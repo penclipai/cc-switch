@@ -76,6 +76,31 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // API Key 变量（本机专用：定义、当前值与刷新状态；不参与同步 / 导出）
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS api_key_vars (
+                name TEXT PRIMARY KEY,
+                script_dir TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 0,
+                timeout_secs INTEGER,
+                lead_time_secs INTEGER,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                value TEXT,
+                state_json TEXT NOT NULL DEFAULT '{}',
+                sort_index INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::add_column_if_missing(
+            conn,
+            "api_key_vars",
+            "retry_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+
         // 2. Provider Endpoints 表
         conn.execute(
             "CREATE TABLE IF NOT EXISTS provider_endpoints (
@@ -716,6 +741,16 @@ impl Database {
                         Self::set_user_version(conn, 24)?;
                     }
                     24 => {
+                        // v25 曾在两个分支中独立发布：本分支增加 API Key 变量重试次数，
+                        // 上游增加 Copilot 开关。旧 v24 必须同时获得这两项结构。
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
                         // GitHub Copilot CLI：MCP 与 Skills 均在 SSOT 中保存独立开关。
                         for table in ["mcp_servers", "skills"] {
                             if Self::table_exists(conn, table)? {
@@ -730,10 +765,17 @@ impl Database {
                         Self::set_user_version(conn, 25)?;
                     }
                     25 => {
-                        // WorkBuddy：MCP 与 Skills 都存开关。
-                        // 早期开发版曾把 enabled_workbuddy 记作 v23（缺 enabled_omp）、v24
-                        // （缺上游 v24 的 enabled_dsh）或 v25（缺上游 v25 的 enabled_copilot），
-                        // 这里顺带补齐这些列；所有列都按"缺失才加"处理，保证幂等。
+                        // v25 的两条发布线具有相同 user_version 但不同表结构，同时 WorkBuddy
+                        // 早期开发版也可能缺少 enabled_omp / enabled_dsh / enabled_copilot。
+                        // 依据实际列按"缺失才加"处理，确保安全幂等升级到 v26。
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
                         if Self::table_exists(conn, "mcp_servers")? {
                             Self::add_column_if_missing(
                                 conn,
@@ -759,19 +801,42 @@ impl Database {
                         Self::set_user_version(conn, 26)?;
                     }
                     26 => {
-                        // 技能仓库支持 GitLab：仓库和已安装的技能各记一个主机。
-                        // 老行不用回填——skill_repos.host 靠列默认值就是 github.com，
-                        // skills.repo_host 为 NULL 也按 github.com 读。
-                        Self::add_skill_repo_host_columns(conn)?;
+                        // 技能仓库支持 GitLab：仓库和已安装的技能各记一个主机；
+                        // 兼容本分支早期 v26 库缺少 retry_count / 早期开关列。
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
+                        Self::migrate_v27_to_v28(conn)?;
                         Self::set_user_version(conn, 27)?;
                     }
                     27 => {
-                        log::info!("迁移数据库从 v27 到 v28（MCP/Skills 添加 CodeBuddy 支持）");
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
                         Self::migrate_v27_to_v28(conn)?;
                         Self::set_user_version(conn, 28)?;
                     }
                     28 => {
-                        log::info!("迁移数据库从 v28 到 v29（MCP/Skills 添加 ZCode 支持）");
+                        log::info!("迁移数据库从 v28 到 v29（对齐 CodeBuddy、API Key 变量列与 ZCode 支持）");
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
+                        Self::migrate_v27_to_v28(conn)?;
                         for table in ["mcp_servers", "skills"] {
                             if Self::table_exists(conn, table)? {
                                 Self::add_column_if_missing(
@@ -785,12 +850,39 @@ impl Database {
                         Self::set_user_version(conn, 29)?;
                     }
                     29 => {
-                        log::info!("迁移数据库从 v29 到 v30（添加 Antigravity 代理配置）");
+                        log::info!("迁移数据库从 v29 到 v30（补齐 ZCode / CodeBuddy 与 API Key 变量列，添加 Antigravity 代理配置）");
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
+                        Self::migrate_v27_to_v28(conn)?;
+                        for table in ["mcp_servers", "skills"] {
+                            if Self::table_exists(conn, table)? {
+                                Self::add_column_if_missing(
+                                    conn,
+                                    table,
+                                    "enabled_zcode",
+                                    "BOOLEAN NOT NULL DEFAULT 0",
+                                )?;
+                            }
+                        }
                         Self::migrate_v29_to_v30(conn)?;
                         Self::set_user_version(conn, 30)?;
                     }
                     30 => {
                         log::info!("迁移数据库从 v30 到 v31（MCP/Skills 添加 Qoder CLI 支持）");
+                        if Self::table_exists(conn, "api_key_vars")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "api_key_vars",
+                                "retry_count",
+                                "INTEGER NOT NULL DEFAULT 0",
+                            )?;
+                        }
                         for table in ["mcp_servers", "skills"] {
                             if Self::table_exists(conn, table)? {
                                 Self::add_column_if_missing(
@@ -4544,6 +4636,175 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrations_reconcile_v24_and_both_v25_schema_variants() -> Result<(), AppError> {
+        for (version, name, expected_retry_count, setup) in [
+            (
+                24,
+                "legacy-v24",
+                0,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('legacy-v24');",
+            ),
+            (
+                25,
+                "upstream-v25",
+                0,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_copilot BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_copilot BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('upstream-v25');",
+            ),
+            (
+                25,
+                "fork-v25",
+                3,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY, retry_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('fork-v25', 3);",
+            ),
+            (
+                26,
+                "fork-v26",
+                2,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY, retry_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_copilot BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_copilot BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('fork-v26', 2);",
+            ),
+            (
+                27,
+                "upstream-v27",
+                0,
+                "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));",
+            ),
+            (
+                28,
+                "fork-v28",
+                4,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY, retry_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('fork-v28', 4);",
+            ),
+            (
+                28,
+                "upstream-v28",
+                0,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));
+                 INSERT INTO api_key_vars VALUES ('upstream-v28');",
+            ),
+            (
+                29,
+                "fork-v29",
+                5,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY, retry_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));
+                 CREATE TABLE proxy_config (app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')));
+                 INSERT INTO api_key_vars VALUES ('fork-v29', 5);",
+            ),
+            (
+                29,
+                "upstream-v29",
+                0,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, enabled_zcode BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, enabled_zcode BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));
+                 CREATE TABLE proxy_config (app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')));
+                 INSERT INTO api_key_vars VALUES ('upstream-v29');",
+            ),
+            (
+                30,
+                "upstream-v30",
+                0,
+                "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+                 CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, enabled_omp BOOLEAN NOT NULL DEFAULT 0, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, enabled_zcode BOOLEAN NOT NULL DEFAULT 0);
+                 CREATE TABLE skills (id TEXT PRIMARY KEY, enabled_dsh BOOLEAN NOT NULL DEFAULT 0, enabled_copilot BOOLEAN NOT NULL DEFAULT 0, enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0, enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0, enabled_zcode BOOLEAN NOT NULL DEFAULT 0, repo_host TEXT);
+                 CREATE TABLE skill_repos (owner TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'github.com', PRIMARY KEY (owner, name));
+                 CREATE TABLE proxy_config (app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')));
+                 INSERT INTO api_key_vars VALUES ('upstream-v30');",
+            ),
+        ] {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch(setup)?;
+            Database::set_user_version(&conn, version)?;
+
+            Database::apply_schema_migrations_on_conn(&conn)?;
+            Database::apply_schema_migrations_on_conn(&conn)?;
+
+            assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+            assert!(Database::has_column(&conn, "mcp_servers", "enabled_omp")?);
+            for table in ["mcp_servers", "skills"] {
+                for col in [
+                    "enabled_dsh",
+                    "enabled_copilot",
+                    "enabled_workbuddy",
+                    "enabled_codebuddy",
+                    "enabled_zcode",
+                    "enabled_qoder",
+                ] {
+                    assert!(
+                        Database::has_column(&conn, table, col)?,
+                        "{name}: missing {table}.{col}"
+                    );
+                }
+            }
+            if Database::table_exists(&conn, "proxy_config")? {
+                let sql: String = conn.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proxy_config'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(sql.contains("'agy'"), "{name}: proxy_config missing agy");
+            }
+            assert!(Database::has_column(&conn, "skill_repos", "host")?);
+            assert!(Database::has_column(&conn, "skills", "repo_host")?);
+            if Database::table_exists(&conn, "api_key_vars")? {
+                assert!(Database::has_column(&conn, "api_key_vars", "retry_count")?);
+                let retry_count: i64 = conn.query_row(
+                    "SELECT retry_count FROM api_key_vars WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(retry_count, expected_retry_count, "{name}");
+            }
+        }
+        // Upstream v31 DB that already had an older api_key_vars table missing retry_count.
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE api_key_vars (name TEXT PRIMARY KEY);
+             INSERT INTO api_key_vars VALUES ('upstream-v31');",
+        )?;
+        Database::set_user_version(&conn, 31)?;
+        Database::create_tables_on_conn(&conn)?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        assert!(Database::has_column(&conn, "api_key_vars", "retry_count")?);
+        let retry_count: i64 = conn.query_row(
+            "SELECT retry_count FROM api_key_vars WHERE name = 'upstream-v31'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retry_count, 0);
+        Ok(())
+    }
 
     #[test]
     fn migrate_v23_to_v24_preserves_existing_session_cursors() -> Result<(), AppError> {

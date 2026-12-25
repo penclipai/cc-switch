@@ -1,5 +1,11 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -7,28 +13,43 @@ import UsageScriptModal from "@/components/UsageScriptModal";
 import type { Provider, UsageScript } from "@/types";
 import { createTestQueryClient } from "../utils/testQueryClient";
 
-vi.mock("@/components/common/FullScreenPanel", () => ({
-  FullScreenPanel: ({
-    isOpen,
-    children,
-    footer,
-  }: {
-    isOpen: boolean;
-    children: ReactNode;
-    footer?: ReactNode;
-  }) =>
-    isOpen ? (
-      <div>
-        <div>{children}</div>
-        <div>{footer}</div>
-      </div>
-    ) : null,
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+vi.mock("@/lib/query", () => ({
+  useSettingsQuery: () => ({ data: undefined }),
+}));
+
+vi.mock("@/hooks/useDarkMode", () => ({
+  useDarkMode: () => false,
 }));
 
 vi.mock("@/components/JsonEditor", () => ({
   default: ({ value }: { value: string }) => (
     <textarea data-testid="usage-script-code" value={value} readOnly />
   ),
+}));
+
+vi.mock("@/components/common/FullScreenPanel", () => ({
+  FullScreenPanel: ({
+    isOpen,
+    children,
+    footer,
+    onClose,
+  }: {
+    isOpen: boolean;
+    children: ReactNode;
+    footer?: ReactNode;
+    onClose: () => void;
+  }) =>
+    isOpen ? (
+      <div>
+        <button onClick={onClose}>panel-close</button>
+        <div>{children}</div>
+        <div>{footer}</div>
+      </div>
+    ) : null,
 }));
 
 const provider: Provider = {
@@ -50,8 +71,9 @@ const provider: Provider = {
 };
 
 function renderModal(
-  onSave: (script: UsageScript) => void,
+  onSave: (script: UsageScript) => void | Promise<void>,
   usageScript?: UsageScript,
+  onClose = vi.fn(),
 ) {
   const client = createTestQueryClient();
   render(
@@ -64,14 +86,60 @@ function renderModal(
         }
         appId="claude"
         isOpen
-        onClose={() => {}}
+        onClose={onClose}
         onSave={onSave}
       />
     </QueryClientProvider>,
   );
+
+  return onClose;
 }
 
-describe("UsageScriptModal Sub2API template", () => {
+describe("UsageScriptModal", () => {
+  it("waits for an async save before closing and ignores repeated saves", async () => {
+    let resolveSave!: () => void;
+    const savePromise = new Promise<void>((resolve) => {
+      resolveSave = resolve;
+    });
+    const onSave = vi.fn(() => savePromise);
+    const onClose = renderModal(onSave);
+
+    const saveButton = screen.getByRole("button", {
+      name: "usageScript.saveConfig",
+    });
+    fireEvent.click(saveButton);
+    fireEvent.click(saveButton);
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(saveButton).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "common.cancel" }),
+    ).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "panel-close" }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSave();
+      await savePromise;
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the modal open when the save owner rejects after showing its error", async () => {
+    const onSave = vi.fn().mockRejectedValue(new Error("save failed"));
+    const onClose = renderModal(onSave);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "usageScript.saveConfig" }),
+    );
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it.each(["qoder"] as const)(
     "reads %s credentials from its native provider",
     async (appId) => {
@@ -116,7 +184,6 @@ describe("UsageScriptModal Sub2API template", () => {
     ).value;
     expect(code).toContain('+ "/v1/usage"');
     expect(code).toContain("Bearer {{apiKey}}");
-    // 与通用模板一样只用 API Key 和地址，不显示访问令牌、用户 ID
     expect(screen.getByLabelText(/API Key/)).toBeInTheDocument();
     expect(
       screen.queryByLabelText("usageScript.accessToken"),

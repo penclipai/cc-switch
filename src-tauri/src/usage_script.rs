@@ -4,24 +4,28 @@ use std::collections::HashMap;
 use url::{Host, Url};
 
 use crate::error::AppError;
+use crate::services::api_key_vars::{resolve, unauthorized::CredentialUse};
 
 /// 执行用量查询脚本
 pub async fn execute_usage_script(
     script_code: &str,
-    api_key: &str,
+    raw_api_key: &str,
     base_url: &str,
     timeout_secs: u64,
     access_token: Option<&str>,
     user_id: Option<&str>,
     template_type: Option<&str>,
 ) -> Result<Value, AppError> {
+    let key = resolve::resolve_key_or_empty(raw_api_key);
+    let credential_use = CredentialUse::capture(raw_api_key, key.as_str())
+        .filter(|_| script_code.contains("{{apiKey}}"));
     // 检测是否为自定义模板模式
     // 优先使用前端传递的 template_type
     let is_custom_template = template_type.map(|t| t == "custom").unwrap_or(false);
 
     // 1. 替换模板变量，避免泄露敏感信息
     let script_with_vars =
-        build_script_with_vars(script_code, api_key, base_url, access_token, user_id);
+        build_script_with_vars(script_code, key.as_str(), base_url, access_token, user_id);
 
     // 2. 验证 base_url 的安全性（仅当提供了 base_url 时）
     // 自定义模板模式下，用户可能不使用模板变量，而是直接在脚本中写完整 URL
@@ -100,7 +104,11 @@ pub async fn execute_usage_script(
             )
         })?;
         validate_request_url(&request.url, &base_url, is_custom_template)?;
-        let response_data = executor.block_on(send_http_request(&request, timeout_secs))?;
+        let credential_use = credential_use
+            .as_ref()
+            .filter(|_| request_uses_api_key(&request, key.as_str()));
+        let response_data =
+            executor.block_on(send_http_request(&request, timeout_secs, credential_use))?;
 
         // Network latency does not consume the extractor's CPU time budget.
         reset_script_deadline(&runtime)?;
@@ -240,6 +248,47 @@ struct RequestConfig {
     body: Option<String>,
 }
 
+fn request_uses_api_key(config: &RequestConfig, api_key: &str) -> bool {
+    if api_key.is_empty() {
+        return false;
+    }
+    let matches = |value: &str| {
+        value == api_key || value.split_ascii_whitespace().any(|token| token == api_key)
+    };
+    if config.headers.values().any(|value| matches(value)) {
+        return true;
+    }
+    if Url::parse(&config.url).is_ok_and(|url| {
+        url.query_pairs().any(|(_, value)| value == api_key)
+            || url
+                .path_segments()
+                .is_some_and(|mut parts| parts.any(|value| value == api_key))
+    }) {
+        return true;
+    }
+    let Some(body) = &config.body else {
+        return false;
+    };
+    body == api_key
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(_, value)| value == api_key)
+        || serde_json::from_str::<Value>(body)
+            .is_ok_and(|value| json_contains_key_value(&value, api_key))
+}
+
+fn json_contains_key_value(value: &Value, api_key: &str) -> bool {
+    match value {
+        Value::String(value) => value == api_key,
+        Value::Array(values) => values
+            .iter()
+            .any(|value| json_contains_key_value(value, api_key)),
+        Value::Object(fields) => fields
+            .values()
+            .any(|value| json_contains_key_value(value, api_key)),
+        _ => false,
+    }
+}
+
+
 /// 流式读取响应文本并强制执行字节数上限
 async fn read_response_text_limited(
     mut resp: reqwest::Response,
@@ -278,7 +327,11 @@ async fn read_response_text_limited(
 }
 
 /// 发送 HTTP 请求
-async fn send_http_request(config: &RequestConfig, timeout_secs: u64) -> Result<String, AppError> {
+async fn send_http_request(
+    config: &RequestConfig,
+    timeout_secs: u64,
+    credential_use: Option<&CredentialUse>,
+) -> Result<String, AppError> {
     // 禁止用量脚本访问 CC Switch 自身的本地代理监听端口，防止回打消耗其他供应商额度
     for (listen_address, listen_port) in crate::proxy::http_client::active_proxy_listeners() {
         crate::proxy::upstream_guard::reject_self_forwarding(
@@ -342,7 +395,16 @@ async fn send_http_request(config: &RequestConfig, timeout_secs: u64) -> Result<
     })?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(credential_use) = credential_use {
+            credential_use.signal();
+        }
+    }
     let text = read_response_text_limited(resp, MAX_USAGE_RESPONSE_BYTES).await?;
+
+    if let Some(credential) = credential_use {
+        credential.observe_json(text.as_bytes());
+    }
 
     if !status.is_success() {
         let preview = if text.len() > 200 {
@@ -880,6 +942,28 @@ mod tests {
             elapsed < std::time::Duration::from_secs(15),
             "interruption took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn detects_the_credential_only_when_the_generated_request_uses_it() {
+        let header_request = RequestConfig {
+            url: "https://api.example.com/v1/usage".into(),
+            method: "GET".into(),
+            headers: HashMap::from([("Authorization".into(), "Bearer key-1".into())]),
+            body: None,
+        };
+        assert!(request_uses_api_key(&header_request, "key-1"));
+        assert!(!request_uses_api_key(&header_request, "key-2"));
+        assert!(!request_uses_api_key(&header_request, "key"));
+
+        let unused_request = RequestConfig {
+            url: "https://api.example.com/v1/usage".into(),
+            method: "GET".into(),
+            headers: HashMap::new(),
+            body: Some(r#"{"query":"usage"}"#.into()),
+        };
+        assert!(!request_uses_api_key(&unused_request, "key-1"));
+        assert!(!request_uses_api_key(&header_request, ""));
     }
 
     async fn serve_usage_response(

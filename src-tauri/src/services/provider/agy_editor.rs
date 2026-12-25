@@ -52,7 +52,7 @@ pub fn view(
 ) -> Result<EditorView, AppError> {
     let row = strip_live_config(settings_config);
     let official = crate::provider::is_official_category(category);
-    let Ok(target) = agy_direct::projection_of(&row, official) else {
+    let Ok(target) = agy_direct::projection_of_raw(&row, official) else {
         return Ok(EditorView {
             settings: row,
             inactive: Vec::new(),
@@ -64,7 +64,7 @@ pub fn view(
     let (mut doc, _) = patch_json::parse(&file.path, pre.as_deref())?;
     // 上一家带进来的独有字段（CA 证书路径）切走时会删掉，预览也一样。
     let prev = crate::mode::current::direct_provider(&state.db, &crate::app_config::AppType::Agy)?
-        .and_then(|prev| agy_direct::projection(&prev).ok());
+        .and_then(|prev| agy_direct::projection_raw(&prev).ok());
     direct_patch(prev.as_ref(), &target).apply_to(&file.path, &mut doc)?;
 
     let mut shown = row.as_object().cloned().unwrap_or_default();

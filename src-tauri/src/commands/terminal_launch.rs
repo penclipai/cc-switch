@@ -258,11 +258,37 @@ pub async fn open_provider_terminal(
             launch
         }
         AppType::Copilot => {
+            if !crate::services::provider::copilot_direct::is_official(provider) {
+                crate::services::api_key_vars::resolve::resolve_settings(
+                    &app_type,
+                    &provider.settings_config,
+                )?;
+            }
             let account = copilot_bound_account(&copilot_auth, provider).await?;
             copilot_terminal_launch(provider, account)?
         }
-        AppType::Codex => codex_terminal_launch(state.db.as_ref(), provider)?,
-        AppType::GrokBuild => grok_terminal_launch(state.db.as_ref(), provider)?,
+        AppType::Codex => {
+            // The terminal projection reads the provider object directly, so
+            // resolve the template only in this process-local copy.
+            let mut resolved_provider = provider.clone();
+            resolved_provider.settings_config =
+                crate::services::api_key_vars::resolve::resolve_settings(
+                    &app_type,
+                    &provider.settings_config,
+                )?
+                .into_owned();
+            codex_terminal_launch(state.db.as_ref(), &resolved_provider)?
+        }
+        AppType::GrokBuild => {
+            // Grok reads the already-projected live config. Still validate a
+            // stored reference before launching so an unresolved template does
+            // not silently bypass the terminal path.
+            crate::services::api_key_vars::resolve::resolve_settings(
+                &app_type,
+                &provider.settings_config,
+            )?;
+            grok_terminal_launch(state.db.as_ref(), provider)?
+        }
         AppType::Claude => {
             use crate::services::provider::claude_official::{terminal_account, AccountTerminal};
             match terminal_account(provider)? {
@@ -277,8 +303,13 @@ pub async fn open_provider_terminal(
                     claude_account_terminal_launch(None)
                 }
                 None => {
-                    let env_vars =
-                        extract_env_vars_from_config(&provider.settings_config, &app_type);
+                    // `{{NAME}}` variable references must be resolved before
+                    // constructing this process-only Claude configuration.
+                    let resolved = crate::services::api_key_vars::resolve::resolve_settings(
+                        &app_type,
+                        &provider.settings_config,
+                    )?;
+                    let env_vars = extract_env_vars_from_config(&resolved, &app_type);
                     let drops = crate::services::provider::claude_switch_drops(
                         state.inner(),
                         &provider.settings_config,
@@ -292,7 +323,12 @@ pub async fn open_provider_terminal(
             }
         }
         _ => {
-            let env_vars = extract_env_vars_from_config(&provider.settings_config, &app_type);
+            // `{{NAME}}` 变量引用换成当前值；无法解析时不启动终端。
+            let resolved = crate::services::api_key_vars::resolve::resolve_settings(
+                &app_type,
+                &provider.settings_config,
+            )?;
+            let env_vars = extract_env_vars_from_config(&resolved, &app_type);
             claude_terminal_launch(&env_vars, &providerId, &provider.name, &Default::default())?
         }
     };
@@ -962,10 +998,11 @@ fn copilot_launch_command(
 ) -> Result<ProviderLaunch, String> {
     let mut env = launch.env;
     if !launch.byok {
-        if let Some((token, domain)) = account {
-            env.push(("COPILOT_GITHUB_TOKEN", Some(token)));
-            env.push(("COPILOT_GH_HOST", Some(domain)));
-        }
+        let (token, domain) = account
+            .map(|(token, domain)| (Some(token), Some(domain)))
+            .unwrap_or((None, None));
+        env.push(("COPILOT_GITHUB_TOKEN", token));
+        env.push(("COPILOT_GH_HOST", domain));
     }
     // npm 装的是 copilot.cmd：不加 `call` 跑完不回到启动 .bat，后面删临时文件（含 Key、
     // GitHub 令牌的 .bat 本身）的几行就不执行了。`call` 会把 `%` 再展开一遍、把引号里的 `^`
@@ -3754,6 +3791,33 @@ mod tests {
             None,
         );
         row.category = Some("official".into());
+        let launch = copilot_terminal_launch(&row, None).unwrap();
+        let command = unix_launch_command(&launch);
+        assert!(
+            command.ends_with(" copilot --model=claude-sonnet-4.6; }"),
+            "{command}"
+        );
+        for key in [
+            "COPILOT_PROVIDER_BASE_URL",
+            "COPILOT_GITHUB_TOKEN",
+            "COPILOT_GH_HOST",
+        ] {
+            assert!(cleared_from_env(&command, key), "{key}: {command}");
+        }
+        let (set_lines, _) = build_windows_launch_env(&launch);
+        assert!(
+            set_lines.contains("set \"COPILOT_GITHUB_TOKEN=\"\r\n"),
+            "{set_lines}"
+        );
+        assert!(
+            set_lines.contains("set \"COPILOT_GH_HOST=\"\r\n"),
+            "{set_lines}"
+        );
+        assert_eq!(
+            launch.batch_command,
+            format!("call copilot \"--model=%{COPILOT_MODEL_BATCH_VAR}%\"")
+        );
+
         let login = copilot_terminal_launch(
             &row,
             Some(("gho_fixture".into(), "github.example.com".into())),

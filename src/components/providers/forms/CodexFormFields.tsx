@@ -1850,6 +1850,7 @@ export function CodexFormFields({
       {/* Codex API Key 输入框（托管 OAuth 预设与官方卡无需 Key） */}
       {!isCopilotPreset && !isXaiOauthPreset && category !== "official" && (
         <ApiKeySection
+          allowVarRef
           id="codexApiKey"
           label="API Key"
           value={codexApiKey}

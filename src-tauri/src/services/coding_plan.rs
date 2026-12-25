@@ -10,6 +10,7 @@ use super::subscription::{
 use super::usage_http::{parse_f64, send_for_json, JsonReply};
 use crate::codex_config::codex_url_host_matches_any;
 use crate::provider::PaceWindow;
+use crate::services::api_key_vars::unauthorized::native_usage;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ── 供应商检测 ──────────────────────────────────────────────
@@ -248,6 +249,7 @@ pub(crate) async fn query_kimi_at(
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     let mut tiers = Vec::new();
 
@@ -478,6 +480,7 @@ async fn query_zhipu_at(url: &str, api_key: &str) -> Result<CodingPlanOutcome, S
         JsonReply::Denied(status) => return Ok(CodingPlanOutcome::Quota(auth_error(status))),
         JsonReply::Failed(message) => return Ok(CodingPlanOutcome::Quota(make_error(message))),
     };
+    native_usage::json(&body);
 
     Ok(zhipu_outcome_from_body(&body))
 }
@@ -590,6 +593,7 @@ async fn query_minimax(api_key: &str, is_cn: bool) -> Result<SubscriptionQuota, 
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     // 检查业务级别错误
     if let Some(base_resp) = body.get("base_resp") {
@@ -639,6 +643,7 @@ async fn query_zenmux(base_url: &str, api_key: &str) -> Result<SubscriptionQuota
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     // 检查业务级别错误
     if body.get("success").and_then(|v| v.as_bool()) != Some(true) {
@@ -878,6 +883,8 @@ async fn query_opencode_go(api_key: &str) -> Result<SubscriptionQuota, String> {
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
 
+    native_usage::json(&body);
+
     let tiers = parse_opencode_go_tiers(&body);
     // 三个窗口一个都没解析出来 = 响应形态不认识（未文档化端点可能再次
     // 变形），明确报错而不是渲染一张空卡片。
@@ -968,6 +975,7 @@ async fn query_ollama_cloud(api_key: &str) -> Result<SubscriptionQuota, String> 
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     let tiers = parse_ollama_cloud_tiers(&body);
     if tiers.is_empty() {
@@ -1076,6 +1084,7 @@ async fn query_mimo_token_plan(api_key: &str) -> Result<SubscriptionQuota, Strin
         }
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     let tiers = parse_mimo_token_plan_tiers(&body);
     if tiers.is_empty() {
@@ -1151,6 +1160,7 @@ async fn query_openkodo_at(url: &str, api_key: &str) -> Result<SubscriptionQuota
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     // 只充了钱包、没订套餐的账户：额度为 0，接口也不返回钱包余额
     let no_plan = body
@@ -1231,6 +1241,7 @@ async fn fetch_command_code_json(
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
+        native_usage::auth_error(response).await;
         return Ok(CommandCodeFetch::AuthExpired);
     }
 
@@ -1238,6 +1249,7 @@ async fn fetch_command_code_json(
         .bytes()
         .await
         .map_err(|e| format!("Failed to read response: {e}"))?;
+    native_usage::bytes(&raw);
     if !status.is_success() {
         let body = String::from_utf8_lossy(&raw);
         return Ok(CommandCodeFetch::Error(format!(
@@ -1246,7 +1258,10 @@ async fn fetch_command_code_json(
     }
 
     match serde_json::from_slice(&raw) {
-        Ok(body) => Ok(CommandCodeFetch::Body(body)),
+        Ok(body) => {
+            native_usage::json(&body);
+            Ok(CommandCodeFetch::Body(body))
+        }
         Err(e) => Ok(CommandCodeFetch::Error(format!(
             "Failed to parse response: {e}"
         ))),
@@ -1997,6 +2012,7 @@ async fn query_zhipu_team_at(
         JsonReply::Denied(status) => return Ok(auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     // 团队版没有套餐不回落余额：用户是显式选的团队版，余额接口也不认组织 / 项目头，
     // 查到的未必是这个团队的钱。

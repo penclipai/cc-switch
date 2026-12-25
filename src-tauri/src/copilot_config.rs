@@ -1228,6 +1228,41 @@ pub(crate) fn add_and_commit<T>(
     Ok(result)
 }
 
+/// Update an existing Copilot provider entry in `providers.json` without creating
+/// missing files or resurrecting removed/draft entries.
+pub(crate) fn replace_provider_if_present(id: &str, settings: &Value) -> Result<bool, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&WRITE_LOCK);
+    let path = providers_path();
+    if !path.exists() {
+        return Ok(false);
+    }
+    let present = std::cell::Cell::new(false);
+    let wrote = std::cell::Cell::new(false);
+    transact(
+        &path,
+        |before| {
+            if !provider_names(before).contains(id) {
+                return Ok(None);
+            }
+            present.set(true);
+            let selected = selected_model()?;
+            check_default(selected.as_deref(), before, id, Some(settings))?;
+            let after = apply_provider(before, id, Some(settings), false)?;
+            if after != *before {
+                wrote.set(true);
+                Ok(Some(after))
+            } else {
+                Ok(None)
+            }
+        },
+        || Ok(()),
+    )?;
+    if wrote.get() {
+        sync_vscode_after_save();
+    }
+    Ok(present.get())
+}
+
 /// CLI persistence has already committed. Projection failures are reported
 /// separately so a VS Code profile cannot roll back a successful CLI operation.
 fn sync_vscode_after_save() {

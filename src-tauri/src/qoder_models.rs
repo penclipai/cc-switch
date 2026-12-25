@@ -108,6 +108,44 @@ pub(crate) fn providers(edition: QoderEdition) -> Result<IndexMap<String, Value>
     Ok(providers_in(read(&settings_path(edition))?.value()))
 }
 
+pub(crate) fn has_provider(edition: QoderEdition, id: &str) -> Result<bool, AppError> {
+    let _guard = lock(edition)?;
+    let path = settings_path(edition);
+    if !path.exists() {
+        return Ok(false);
+    }
+    Ok(read(&path)?
+        .value()
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|providers| providers.contains_key(id)))
+}
+
+pub(crate) fn replace_provider_if_present(
+    edition: QoderEdition,
+    id: &str,
+    provider: Value,
+) -> Result<bool, AppError> {
+    let _guard = lock(edition)?;
+    let path = settings_path(edition);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut document = read(&path)?;
+    let exists = document
+        .value()
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|providers| providers.contains_key(id));
+    if !exists {
+        return Ok(false);
+    }
+    let mut next = document.value().clone();
+    put_provider_in(&mut next, id, provider)?;
+    qoder_config::write_settings(&path, &mut document, &mut next)?;
+    Ok(true)
+}
+
 /// 所选版本的默认模型（`model.name`，没写时是 `auto`）。
 pub(crate) fn current_model(edition: QoderEdition) -> Result<String, AppError> {
     let _guard = lock(edition)?;

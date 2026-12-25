@@ -51,6 +51,7 @@ use crate::proxy::providers::copilot_model_map::{
     transport_for, CopilotProtocol, CopilotTransport, ResolvedCopilotModel,
 };
 use crate::proxy::providers::xai_oauth_auth::XaiOAuthManager;
+use crate::services::api_key_vars::unauthorized::{self, CredentialUse};
 use crate::{
     app_config::AppType,
     provider::{CodexCopilotApiFormat, LocalProxyRequestOverrides, Provider},
@@ -73,6 +74,74 @@ use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
+/// Pass a likely-JSON, non-SSE response through while recording at most the
+/// proxy's established response-body maximum. This does not pre-read or replay
+/// the body. Each upstream chunk reaches the client unchanged.
+fn observe_json_unauthorized_response(
+    response: ProxyResponse,
+    credential_use: CredentialUse,
+) -> ProxyResponse {
+    if response.is_sse() {
+        return response;
+    }
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    let content_encoding = get_content_encoding(&headers);
+    let inspect_untyped_or_text = response.content_type().is_none_or(|content_type| {
+        response.is_json()
+            || content_type
+                .split(';')
+                .next()
+                .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/plain"))
+    });
+    if !inspect_untyped_or_text {
+        return response;
+    }
+    let observed = async_stream::stream! {
+        let mut body = Some(bytes::BytesMut::new());
+        let mut check_prefix = content_encoding.is_none();
+        let mut response_stream = response.bytes_stream();
+
+        while let Some(chunk) = response_stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if check_prefix {
+                        if let Some(first) = bytes.iter().find(|byte| !byte.is_ascii_whitespace()) {
+                            check_prefix = false;
+                            if *first != b'{' { body = None; }
+                        }
+                    }
+                    if let Some(observed) = body.as_mut() {
+                        if observed.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BODY_BYTES {
+                            observed.extend_from_slice(&bytes);
+                        } else {
+                            body = None;
+                        }
+                    }
+                    yield Ok(bytes);
+                }
+                Err(error) => {
+                    body = None;
+                    yield Err(error);
+                    break;
+                }
+            }
+        }
+
+        if let Some(raw) = body {
+            match content_encoding.as_deref() {
+                Some(encoding) => match decompress_body_with_limit(encoding, &raw, MAX_RESPONSE_BODY_BYTES) {
+                    Ok(Some(decoded)) => credential_use.observe_json(&decoded),
+                    Ok(None) => credential_use.observe_json(&raw),
+                    Err(_) => {}
+                },
+                None => credential_use.observe_json(&raw),
+            }
+        }
+    };
+    ProxyResponse::streamed(status, headers, observed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexUpstreamFormat {
@@ -2483,7 +2552,13 @@ impl RequestForwarder {
         // 获取认证头（提前准备，用于内联替换），同时保留仅用于日志脱敏的
         // 精确认证材料。实际日志永远不输出这些值。
         let mut log_secrets: Vec<String> = Vec::new();
+        // The raw credential comes from the adapter's selected field. Capturing
+        // it after managed OAuth substitution avoids refreshing an unrelated
+        // variable with the same current literal value.
+        let mut unauthorized_credential: Option<CredentialUse> = None;
+        let mut auth_is_google_only = false;
         let mut auth_headers = if let Some(mut auth) = adapter.extract_auth(provider) {
+            auth_is_google_only = auth.strategy == AuthStrategy::Google;
             // GitHub Copilot 特殊处理：从 CopilotAuthManager 获取真实 token
             if auth.strategy == AuthStrategy::GitHubCopilot {
                 let token = match &auto_route {
@@ -2506,6 +2581,18 @@ impl RequestForwarder {
             if auth.strategy == AuthStrategy::XaiOAuth {
                 let token = self.xai_oauth_access_token(provider).await?;
                 auth = AuthInfo::new(token, AuthStrategy::XaiOAuth);
+            }
+
+            if !codex_official_auth_passthrough
+                && !matches!(
+                    auth.strategy,
+                    AuthStrategy::GitHubCopilot | AuthStrategy::CodexOAuth | AuthStrategy::XaiOAuth
+                )
+            {
+                if let Some(raw_credential) = adapter.extract_selected_raw_credential(provider) {
+                    unauthorized_credential =
+                        CredentialUse::capture(&raw_credential, &auth.api_key);
+                }
             }
 
             for secret in std::iter::once(&auth.api_key).chain(auth.access_token.iter()) {
@@ -2665,10 +2752,15 @@ impl RequestForwarder {
         );
 
         if matches!(app_type, AppType::Agy) {
-            apply_agy_row_headers(
-                &mut ordered_headers,
-                crate::proxy::providers::agy::upstream_headers(provider),
-            );
+            let custom_headers = crate::proxy::providers::agy::upstream_headers(provider);
+            if auth_is_google_only
+                && custom_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("x-goog-api-key"))
+            {
+                unauthorized_credential = None;
+            }
+            apply_agy_row_headers(&mut ordered_headers, custom_headers);
         }
 
         // 托管 OAuth 的 workspace 由账号绑定决定，覆盖客户端或本地代理配置的旧值。
@@ -2773,6 +2865,17 @@ impl RequestForwarder {
                         .is_some_and(|object| object.remove(*field).is_some())
                 });
                 let Some(field) = field else {
+                    if let ProxyError::UpstreamError {
+                        body: Some(body_text),
+                        ..
+                    } = &err
+                    {
+                        if unauthorized::json_code_401(body_text.as_bytes()) {
+                            if let Some(credential_use) = unauthorized_credential.as_ref() {
+                                credential_use.signal();
+                            }
+                        }
+                    }
                     return Err(err);
                 };
                 log::warn!(
@@ -2820,6 +2923,12 @@ impl RequestForwarder {
         }
 
         if status.is_success() {
+            let response = match unauthorized_credential.take() {
+                Some(credential_use) => {
+                    observe_json_unauthorized_response(response, credential_use)
+                }
+                None => response,
+            };
             let mut response = self
                 .validate_success_response(
                     response,
@@ -2853,7 +2962,26 @@ impl RequestForwarder {
             }
             Ok((response, resolved_claude_api_format, outbound_model))
         } else {
-            Err(upstream_error(response, auto_deadline).await?)
+            if status == http::StatusCode::UNAUTHORIZED {
+                if let Some(credential_use) = unauthorized_credential.as_ref() {
+                    credential_use.signal();
+                }
+            }
+            let err = upstream_error(response, auto_deadline).await?;
+            if status != http::StatusCode::UNAUTHORIZED {
+                if let ProxyError::UpstreamError {
+                    body: Some(body_text),
+                    ..
+                } = &err
+                {
+                    if unauthorized::json_code_401(body_text.as_bytes()) {
+                        if let Some(credential_use) = unauthorized_credential.as_ref() {
+                            credential_use.signal();
+                        }
+                    }
+                }
+            }
+            Err(err)
         }
     }
 

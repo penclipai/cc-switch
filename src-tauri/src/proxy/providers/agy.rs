@@ -217,7 +217,8 @@ impl ProviderAdapter for AgyAdapter {
     }
 
     fn extract_auth(&self, provider: &Provider) -> Option<AuthInfo> {
-        let key = env_text(provider, "GEMINI_API_KEY")?.to_string();
+        let raw_key = env_text(provider, "GEMINI_API_KEY")?;
+        let key = crate::services::api_key_vars::resolve::resolve_key_for_use(&raw_key)?;
         let protocol = row_wire_protocol(&provider.settings_config);
         let strategy = if protocol == WIRE_OPENAI {
             AuthStrategy::Bearer
@@ -227,6 +228,10 @@ impl ProviderAdapter for AgyAdapter {
             AuthStrategy::GoogleWithBearer
         };
         Some(AuthInfo::new(key, strategy))
+    }
+
+    fn extract_selected_raw_credential(&self, provider: &Provider) -> Option<String> {
+        env_text(provider, "GEMINI_API_KEY").map(str::to_string)
     }
 
     fn build_url(&self, base_url: &str, endpoint: &str) -> String {

@@ -206,6 +206,18 @@ impl Provider {
         &self,
         app_type: &crate::app_config::AppType,
     ) -> (String, String) {
+        let (base_url, raw_api_key) = self.usage_credential_templates(app_type);
+        let api_key = crate::services::api_key_vars::resolve::resolve_key_or_empty(&raw_api_key);
+        (base_url, api_key)
+    }
+
+    /// Returns the URL and exact stored key template selected by the per-app
+    /// fallback rules. The caller resolves the template once immediately
+    /// before its request, so it can bind any rejection to this exact field.
+    pub(crate) fn usage_credential_templates(
+        &self,
+        app_type: &crate::app_config::AppType,
+    ) -> (String, String) {
         use crate::app_config::AppType;
 
         let settings = &self.settings_config;
@@ -288,7 +300,19 @@ impl Provider {
             ),
             AppType::Kimi => (
                 str_at(settings.pointer("/provider/base_url")),
-                str_at(settings.pointer("/provider/api_key")),
+                match str_at(settings.pointer("/provider/api_key")) {
+                    key if !key.is_empty() => key,
+                    _ => first_non_empty(
+                        settings.pointer("/provider/env"),
+                        &[
+                            "KIMI_API_KEY",
+                            "ANTHROPIC_API_KEY",
+                            "OPENAI_API_KEY",
+                            "GOOGLE_API_KEY",
+                            "VERTEXAI_API_KEY",
+                        ],
+                    ),
+                },
             ),
             AppType::Hermes => (
                 str_at(settings.get("base_url")),
@@ -373,10 +397,20 @@ impl Provider {
             }
             // Oh My Pi custom providers use the models.yml field names. omp reads `apiKey` as
             // an environment variable name first, so resolve it before sending.
-            AppType::Omp => (
-                crate::omp_config::provider_base_url(settings).unwrap_or_default(),
-                crate::omp_config::resolve_usage_api_key(&str_at(settings.get("apiKey"))),
-            ),
+            AppType::Omp => {
+                let raw = str_at(settings.get("apiKey"));
+                let api_key = if crate::services::api_key_vars::resolve::parse_ref(&raw).is_some()
+                    || crate::services::api_key_vars::resolve::is_malformed_ref(&raw)
+                {
+                    raw
+                } else {
+                    crate::omp_config::resolve_usage_api_key(&raw)
+                };
+                (
+                    crate::omp_config::provider_base_url(settings).unwrap_or_default(),
+                    api_key,
+                )
+            }
         };
 
         // Trim trailing slashes so `services/provider/usage.rs` (which delegates here)
@@ -1408,6 +1442,24 @@ mod tests {
     }
 
     #[test]
+    fn usage_credential_source_keeps_the_selected_fallback_field() {
+        let provider = Provider::with_id(
+            "provider-1".to_string(),
+            "Provider".to_string(),
+            json!({
+                "env": {
+                    "ANTHROPIC_AUTH_TOKEN": "{{SELECTED_KEY}}",
+                    "ANTHROPIC_API_KEY": "{{UNSELECTED_SAME_VALUE}}"
+                }
+            }),
+            None,
+        );
+
+        let (_, raw_key) = provider.usage_credential_templates(&AppType::Claude);
+        assert_eq!(raw_key, "{{SELECTED_KEY}}");
+    }
+
+    #[test]
     fn provider_meta_serializes_pricing_model_source() {
         let meta = ProviderMeta {
             pricing_model_source: Some("response".to_string()),
@@ -2170,6 +2222,51 @@ mod tests {
         assert_eq!(
             p.resolve_usage_credentials(&AppType::Claude),
             (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn usage_credential_templates_support_kimi_env_and_omp_refs() {
+        let kimi = provider_with(json!({
+            "provider": {
+                "type": "kimi",
+                "base_url": "https://api.kimi.example/v1/",
+                "api_key": "",
+                "env": {
+                    "KIMI_API_KEY": "{{KIMI_VAR}}"
+                }
+            }
+        }));
+        assert_eq!(
+            kimi.usage_credential_templates(&AppType::Kimi),
+            (
+                "https://api.kimi.example/v1".to_string(),
+                "{{KIMI_VAR}}".to_string()
+            )
+        );
+
+        let omp_valid = provider_with(json!({
+            "baseUrl": "https://api.omp.example/v1/",
+            "apiKey": "{{OMP_VAR}}"
+        }));
+        assert_eq!(
+            omp_valid.usage_credential_templates(&AppType::Omp),
+            (
+                "https://api.omp.example/v1".to_string(),
+                "{{OMP_VAR}}".to_string()
+            )
+        );
+
+        let omp_malformed = provider_with(json!({
+            "baseUrl": "https://api.omp.example/v1",
+            "apiKey": "{{BAD VAR}}"
+        }));
+        assert_eq!(
+            omp_malformed.usage_credential_templates(&AppType::Omp),
+            (
+                "https://api.omp.example/v1".to_string(),
+                "{{BAD VAR}}".to_string()
+            )
         );
     }
 }

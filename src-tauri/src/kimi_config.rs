@@ -462,6 +462,86 @@ pub(crate) fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
     save_and_commit(id, Some(config), false, || Ok(()))
 }
 
+/// Update only credential fields for an existing non-official Kimi provider without
+/// creating missing files, resurrecting removed entries, or disturbing native models.
+pub(crate) fn replace_provider_if_present(id: &str, config: Value) -> Result<bool, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&WRITE_LOCK);
+    let path = config_path();
+    if !path.exists() {
+        return Ok(false);
+    }
+    let before = read(&path)?;
+    let Some(existing) = before
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get(id))
+    else {
+        return Ok(false);
+    };
+    if is_official_provider(&json!({ "provider": existing })) {
+        return Ok(false);
+    }
+    let Some(src_provider) = config.get("provider").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    let mut after = before.clone();
+    let target = after["providers"][id]
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("Invalid Kimi Code provider entry".into()))?;
+    if let Some(api_key) = src_provider.get("api_key").and_then(Value::as_str) {
+        if !api_key.is_empty() {
+            target.insert("api_key".into(), json!(api_key));
+            target.remove("api_key_env");
+        }
+    }
+    if let Some(src_env) = src_provider.get("env").and_then(Value::as_object) {
+        const API_KEY_ENV_KEYS: &[&str] = &[
+            "KIMI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GOOGLE_API_KEY",
+            "VERTEXAI_API_KEY",
+        ];
+        let updates: Vec<(&str, &str)> = API_KEY_ENV_KEYS
+            .iter()
+            .filter_map(|&key| {
+                let val = src_env.get(key)?.as_str()?;
+                (!val.is_empty()).then_some((key, val))
+            })
+            .collect();
+        if !updates.is_empty() {
+            let env_obj = target
+                .entry("env")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| AppError::Config("Invalid Kimi Code provider env".into()))?;
+            for (k, v) in updates {
+                env_obj.insert(k.into(), json!(v));
+            }
+        }
+    }
+    let existing_models: serde_json::Map<String, Value> = before
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .iter()
+                .filter(|(_, model)| model.get("provider").and_then(Value::as_str) == Some(id))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let candidate = json!({
+        "provider": after["providers"][id],
+        "models": existing_models,
+    });
+    validate_provider(id, &candidate)?;
+    if before != after {
+        write(&path, &before, &after)?;
+    }
+    Ok(true)
+}
+
 /// Resolve the selected native alias through models, not by splitting its name:
 /// aliases can be arbitrary and provider ids may contain punctuation.
 pub(crate) fn current_provider() -> Result<String, AppError> {

@@ -137,7 +137,7 @@ pub(crate) async fn execute_and_format_usage_result(
 
 /// Resolve `(api_key, base_url)` for the JS-script path: explicit non-empty
 /// script values win, otherwise fall back to the provider's stored config via
-/// `Provider::resolve_usage_credentials` — the same per-app resolver the
+/// `Provider::usage_credential_templates` — the same per-app resolver the
 /// native balance/coding-plan path and the frontend `getProviderCredentials`
 /// use, so `{{apiKey}}`/`{{baseUrl}}` match what the UI shows for them.
 fn resolve_script_credentials(
@@ -146,13 +146,13 @@ fn resolve_script_credentials(
     api_key: Option<&str>,
     base_url: Option<&str>,
 ) -> (String, String) {
-    let (provider_base_url, provider_api_key) = provider.resolve_usage_credentials(app_type);
+    let (provider_base_url, provider_raw_api_key) = provider.usage_credential_templates(app_type);
 
-    let api_key = api_key
+    let raw_api_key = api_key
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .unwrap_or(provider_api_key);
+        .unwrap_or(provider_raw_api_key);
 
     let base_url = base_url
         .map(str::trim)
@@ -161,6 +161,7 @@ fn resolve_script_credentials(
         .map(|value| value.trim_end_matches('/').to_owned())
         .unwrap_or(provider_base_url);
 
+    let api_key = crate::services::api_key_vars::resolve::resolve_key_or_empty(&raw_api_key);
     // Qoder 的 Key 可以写成 `${VAR}` 引用环境变量，脚本里显式填的也按同样规则解析。
     let api_key = if matches!(app_type, AppType::Qoder) {
         crate::qoder_config::resolve_credential(&api_key)
@@ -187,7 +188,13 @@ fn load_usage_provider(
                 crate::qoder_models::providers(crate::qoder_config::current_edition())?
                     .shift_remove(provider_id)
             {
-                provider.settings_config = native;
+                provider.settings_config =
+                    crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                        &AppType::Qoder,
+                        &provider.settings_config,
+                        &native,
+                    )
+                    .unwrap_or(native);
             }
         }
     }
