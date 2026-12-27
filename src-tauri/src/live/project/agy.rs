@@ -110,6 +110,18 @@ impl AgyProjection {
     /// 从供应商行取出网关设置。`official` 为真（官方登录卡）或者没有 Key 时投影为空。
     /// 行要先经 `agy_direct` 校验（字符串、单行）。
     pub fn of(settings: &Value, official: bool) -> Self {
+        let resolved = crate::services::api_key_vars::resolve::resolve_settings_lossy(
+            &crate::app_config::AppType::Agy,
+            settings,
+        );
+        Self::of_internal(&resolved, official)
+    }
+
+    pub(crate) fn of_raw(settings: &Value, official: bool) -> Self {
+        Self::of_internal(settings, official)
+    }
+
+    fn of_internal(settings: &Value, official: bool) -> Self {
         let env = settings.get("env");
         let Some(key) = env_text(env, "GEMINI_API_KEY").filter(|_| !official) else {
             return Self::default();

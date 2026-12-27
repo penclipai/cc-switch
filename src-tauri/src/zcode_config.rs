@@ -1202,8 +1202,10 @@ pub fn get_providers() -> Result<Map<String, Value>, AppError> {
 /// 设置（新增/更新）一个 provider 条目
 ///
 /// `config` 应为 ZCodeProviderConfig 形状；解析失败时退化为从原始 JSON 摘
-/// 最小字段（与 live.rs 的 raw fallback 对应）。
-pub fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
+fn provider_rule_and_models(
+    id: &str,
+    config: &Value,
+) -> (Value, Option<IndexMap<String, ZCodeModel>>) {
     let typed = serde_json::from_value::<ZCodeProviderConfig>(config.clone());
     let rule = match &typed {
         Ok(typed) => provider_config_to_rule(id, typed),
@@ -1211,16 +1213,48 @@ pub fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
             log::warn!(
                 "Failed to parse ZCode provider config for '{id}', writing minimal rule: {e}"
             );
-            raw_value_to_rule(id, &config)
+            raw_value_to_rule(id, config)
         }
     };
-    let models = typed.as_ref().ok().map(|t| &t.models);
+    let models = typed.ok().map(|t| t.models);
+    (rule, models)
+}
+
+/// 最小字段（与 live.rs 的 raw fallback 对应）。
+pub fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
+    let (rule, models) = provider_rule_and_models(id, &config);
 
     let path = get_zcode_provider_config_path();
     with_zcode_file_lock(&path, || {
         let mut doc = read_zcode_provider_config()?;
-        upsert_provider_rule(&mut doc, id, rule, models)?;
+        upsert_provider_rule(&mut doc, id, rule, models.as_ref())?;
         write_zcode_provider_config_unlocked(&path, &doc)
+    })
+}
+
+/// Replace an existing ZCode provider rule without creating the file or a new rule.
+pub fn replace_provider_if_present(id: &str, config: Value) -> Result<bool, AppError> {
+    let (rule, models) = provider_rule_and_models(id, &config);
+
+    let path = get_zcode_provider_config_path();
+    with_zcode_file_lock(&path, || {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut doc = read_zcode_provider_config()?;
+        let exists = doc
+            .pointer("/config/providerConfigRules/providerRules")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|r| r.get("providerId").and_then(Value::as_str) == Some(id))
+            });
+        if !exists {
+            return Ok(false);
+        }
+        upsert_provider_rule(&mut doc, id, rule, models.as_ref())?;
+        write_zcode_provider_config_unlocked(&path, &doc)?;
+        Ok(true)
     })
 }
 

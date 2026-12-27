@@ -126,7 +126,7 @@ fn save_row(
     let _guard = lock_native_provider_operations(state, &app);
     ProviderService::prepare_new_provider(&app, &mut provider)?;
     // 写文件前先校验，不合法的行连库都不进。
-    projection(&provider)?;
+    projection_raw(&provider)?;
     let previous = state.db.get_provider_by_id(&provider.id, &app)?;
     super::official_account_cards::ensure_official_binding_unchanged(
         &app,
@@ -142,8 +142,16 @@ fn save_row(
     // 网关在用时登录不生效，退出路由后就是它。
     // 上面的原生锁就是切换锁，这里只补完上一次没做完的写入。
     crate::mode::controller::settle_locked(state, &app)?;
-    if crate::mode::current::is_proxy(&app) {
-        state.db.save_provider(&app, &provider)?;
+    let mode = crate::mode::current::mode_state(&app);
+    ProviderService::ensure_editor_provider_switchable_if_projected(
+        state,
+        &app,
+        &mode,
+        &provider,
+        is_current || current.is_none(),
+    )?;
+    if mode.is_proxy() {
+        state.db.save_provider_from_user(&app, &provider)?;
         let mut resync_changed = false;
         let written = (|| {
             if binding_changed && is_current {
@@ -170,7 +178,7 @@ fn save_row(
         });
     }
     if !is_current && current.is_some() {
-        state.db.save_provider(&app, &provider)?;
+        state.db.save_provider_from_user(&app, &provider)?;
         let written = write_edits(&state.db, &edits);
         ProviderService::keep_row_if_written(
             state,
@@ -184,7 +192,7 @@ fn save_row(
         });
     }
 
-    state.db.save_provider(&app, &provider)?;
+    state.db.save_provider_from_user(&app, &provider)?;
     let written = (|| {
         if binding_changed {
             tauri::async_runtime::block_on(switch_to_bound_account(accounts, &provider))?;
@@ -214,6 +222,11 @@ pub(crate) fn switch(
         .db
         .get_provider_by_id(id, &app)?
         .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
+    crate::services::api_key_vars::ensure_provider_switchable(
+        &state.db,
+        &app,
+        &target.settings_config,
+    )?;
     projection(&target)?;
     // 切换和进入 / 退出路由都会改 config.json 和指针：调用方持有的原生锁就是这个应用的切换锁
     // （不可重入，不能再拿），补完上一次没做完的写入之后再读模式（同 `ProviderService::switch`）。
@@ -378,6 +391,15 @@ pub(crate) fn projection(provider: &Provider) -> Result<AgyProjection, AppError>
 pub(crate) fn projection_of(row: &Value, official: bool) -> Result<AgyProjection, AppError> {
     let settings = live_settings_of(row, official)?;
     Ok(AgyProjection::of(&settings, official))
+}
+
+pub(super) fn projection_raw(provider: &Provider) -> Result<AgyProjection, AppError> {
+    projection_of_raw(&provider.settings_config, is_official(provider))
+}
+
+pub(super) fn projection_of_raw(row: &Value, official: bool) -> Result<AgyProjection, AppError> {
+    let settings = live_settings_of(row, official)?;
+    Ok(AgyProjection::of_raw(&settings, official))
 }
 
 /// 切到 `target`：同一个操作里写 `config.json`、改指针。`prev` 是 live 现在对应的那家
@@ -758,7 +780,11 @@ fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
 /// 官方卡跑原生 `agy`：启用的是第三方卡时 `config.json` 开着网关，原生 `agy` 走的是网关，
 /// 网关和 Google 登录又互斥，没法只给这一个终端关掉网关，所以要先启用这张官方卡。
 pub(crate) fn terminal_launch(provider: &Provider) -> Result<agy_config::AgyLaunch, AppError> {
-    let settings = live_settings(provider)?;
+    let raw_settings = live_settings(provider)?;
+    let settings = crate::services::api_key_vars::resolve::resolve_settings(
+        &AppType::Agy,
+        &raw_settings,
+    )?;
     let launch = agy_config::prepare_launch(&provider.id, &settings)?;
     if !launch.key_mode && agy_config::live_gateway_enabled() {
         return Err(AppError::localized(

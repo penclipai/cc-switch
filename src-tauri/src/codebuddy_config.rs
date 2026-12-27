@@ -208,10 +208,17 @@ fn write_entry(
     id: &str,
     entry: Option<Value>,
     create_only: bool,
-) -> Result<(), AppError> {
+    replace_only: bool,
+) -> Result<bool, AppError> {
+    if replace_only && !path.exists() {
+        return Ok(false);
+    }
     let _guard = MODELS_LOCK
         .lock()
         .map_err(|_| AppError::Message("CodeBuddy models.json lock poisoned".into()))?;
+    if replace_only && !path.exists() {
+        return Ok(false);
+    }
     let mut document = read_document(path)?;
     let mut desired = document.value().clone();
     let mut models = models_of(&desired)?;
@@ -224,9 +231,15 @@ fn write_entry(
             "CodeBuddy model '{id}' already exists"
         )));
     }
+    if replace_only && position.is_none() {
+        return Ok(false);
+    }
 
     match entry {
         Some(mut entry) => {
+            if replace_only {
+                validate_provider(id, &entry)?;
+            }
             entry
                 .as_object_mut()
                 .expect("validated object")
@@ -247,7 +260,7 @@ fn write_entry(
         }
         None => {
             let Some(index) = position else {
-                return Ok(());
+                return Ok(false);
             };
             // CodeBuddy lists custom models as `custom-local:<id>` and accepts either form.
             let selected = selected_model(settings);
@@ -268,31 +281,59 @@ fn write_entry(
         .expect("JsoncDocument root is an object")
         .insert("models".into(), Value::Array(models));
     if !document.apply(&desired)? && path.exists() {
-        return Ok(());
+        return Ok(replace_only);
     }
     let source = document.validated_source()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| AppError::io(parent, error))?;
     }
-    atomic_write_private(path, source.as_bytes())
+    atomic_write_private(path, source.as_bytes())?;
+    Ok(true)
 }
 
 pub(crate) fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
     validate_provider(id, &config)?;
-    write_entry(&config_path(), &settings_path(), id, Some(config), false)
+    write_entry(
+        &config_path(),
+        &settings_path(),
+        id,
+        Some(config),
+        false,
+        false,
+    )
+    .map(|_| ())
 }
 
 /// Like `set_provider`, but never replaces an existing model entry.
 pub(crate) fn add_provider(id: &str, config: Value) -> Result<(), AppError> {
     validate_provider(id, &config)?;
-    write_entry(&config_path(), &settings_path(), id, Some(config), true)
+    write_entry(
+        &config_path(),
+        &settings_path(),
+        id,
+        Some(config),
+        true,
+        false,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn replace_provider_if_present(id: &str, config: Value) -> Result<bool, AppError> {
+    write_entry(
+        &config_path(),
+        &settings_path(),
+        id,
+        Some(config),
+        false,
+        true,
+    )
 }
 
 pub(crate) fn remove_provider(id: &str) -> Result<(), AppError> {
     if !config_path().exists() {
         return Ok(());
     }
-    write_entry(&config_path(), &settings_path(), id, None, false)
+    write_entry(&config_path(), &settings_path(), id, None, false, false).map(|_| ())
 }
 
 #[cfg(test)]
@@ -379,6 +420,7 @@ mod tests {
             "cc-model",
             Some(model("https://api.example.com/v1/chat/completions")),
             true,
+            false,
         )
         .unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -396,11 +438,12 @@ mod tests {
             &settings,
             "cc-model",
             Some(model("https://x.example")),
-            true
+            true,
+            false,
         )
         .is_err());
 
-        write_entry(&path, &settings, "cc-model", None, false).unwrap();
+        write_entry(&path, &settings, "cc-model", None, false, false).unwrap();
         let value = read_document(&path).unwrap().value().clone();
         assert_eq!(
             providers_in(&value).unwrap().keys().collect::<Vec<_>>(),
@@ -420,6 +463,7 @@ mod tests {
             &settings,
             "m",
             Some(model("https://api.example.com/v1/chat/completions")),
+            false,
             false,
         )
         .unwrap();
@@ -445,6 +489,7 @@ mod tests {
             "m",
             Some(model("https://e.example")),
             false,
+            false,
         )
         .unwrap();
         let value = read_document(&path).unwrap().value().clone();
@@ -456,6 +501,7 @@ mod tests {
             &settings,
             "m",
             Some(model("https://e.example")),
+            false,
             false,
         )
         .unwrap();
@@ -474,16 +520,17 @@ mod tests {
             "chosen",
             Some(model("https://e.example")),
             false,
+            false,
         )
         .unwrap();
         fs::write(&settings, r#"{"model":"chosen"}"#).unwrap();
         let before = fs::read_to_string(&path).unwrap();
-        assert!(write_entry(&path, &settings, "chosen", None, false).is_err());
+        assert!(write_entry(&path, &settings, "chosen", None, false, false).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         fs::write(&settings, r#"{"model":"custom-local:chosen"}"#).unwrap();
-        assert!(write_entry(&path, &settings, "chosen", None, false).is_err());
+        assert!(write_entry(&path, &settings, "chosen", None, false, false).is_err());
         fs::write(&settings, r#"{"model":"other"}"#).unwrap();
-        write_entry(&path, &settings, "chosen", None, false).unwrap();
+        write_entry(&path, &settings, "chosen", None, false, false).unwrap();
     }
 
     #[test]
@@ -498,7 +545,8 @@ mod tests {
             &settings,
             "m",
             Some(model("https://e.example")),
-            false
+            false,
+            false,
         )
         .is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
@@ -515,7 +563,8 @@ mod tests {
             &settings,
             "m",
             Some(model("https://e.example")),
-            false
+            false,
+            false,
         )
         .is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"models":{"a":1}}"#);

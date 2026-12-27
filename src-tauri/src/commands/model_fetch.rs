@@ -24,7 +24,13 @@ pub async fn get_agy_models(
     apiKey: Option<String>,
     baseUrl: Option<String>,
 ) -> Result<Vec<FetchedModel>, String> {
-    let api_key = apiKey.filter(|key| !key.trim().is_empty());
+    let api_key = apiKey
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| {
+            crate::services::api_key_vars::resolve::resolve_value(&key).map(|v| v.into_owned())
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let base_url = baseUrl.filter(|url| !url.trim().is_empty());
     // 登录态不在 settings.json 里：首次使用、只用官方登录时它可能还不存在，列模型只依赖
     // CLI 自己。文件在但坏了照样报错，免得静默略过。

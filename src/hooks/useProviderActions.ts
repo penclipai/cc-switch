@@ -290,8 +290,13 @@ export function useProviderActions(
               toast.warning(message, { duration: 6000 });
             }
           }
+          // `api_key_var_refresh_failed:` is already surfaced by the global
+          // `api-key-var-refresh-failed` event toast; do not misreport it as a
+          // previous-provider backfill failure.
           const hasOtherWarnings = result.warnings.some(
-            (warning) => !coded.some(({ code }) => warning.startsWith(code)),
+            (warning) =>
+              !warning.startsWith("api_key_var_refresh_failed:") &&
+              !coded.some(({ code }) => warning.startsWith(code)),
           );
           if (hasOtherWarnings) {
             toast.warning(
@@ -432,6 +437,7 @@ export function useProviderActions(
             defaultValue: "用量查询配置保存失败",
           });
         toast.error(detail);
+        throw error;
       }
     },
     [activeApp, queryClient, t],

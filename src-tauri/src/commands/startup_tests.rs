@@ -234,7 +234,17 @@ fn startup_database_commands_yield_during_session_sync_contention() {
         None,
     );
     db.save_provider(&AppType::Kimi, &kimi).unwrap();
-    query!(add_provider_to_live_config, "kimi".into(), kimi.id.clone());
+    while_connection_locked(
+        &db,
+        "add_provider_to_live_config",
+        super::add_provider_to_live_config(
+            app.handle().clone(),
+            app.state(),
+            "kimi".into(),
+            kimi.id.clone(),
+        ),
+    )
+    .unwrap();
     query!(
         remove_provider_from_live_config,
         "kimi".into(),

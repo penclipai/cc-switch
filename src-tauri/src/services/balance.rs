@@ -13,6 +13,7 @@
 use super::usage_http::{parse_f64, send_for_json, JsonReply};
 use crate::codex_config::codex_url_host_matches_any;
 use crate::provider::{RemainingKind, UsageData, UsageResult};
+use crate::services::api_key_vars::unauthorized::native_usage;
 use std::time::Duration;
 
 // ── 供应商检测 ──────────────────────────────────────────────
@@ -129,6 +130,7 @@ async fn query_deepseek(api_key: &str) -> Result<UsageResult, String> {
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_deepseek_balance(&body))
 }
@@ -191,6 +193,7 @@ async fn query_stepfun(api_key: &str) -> Result<UsageResult, String> {
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     let balance = parse_f64_field(&body, "balance").unwrap_or(0.0);
 
@@ -236,6 +239,7 @@ async fn query_siliconflow(api_key: &str, is_cn: bool) -> Result<UsageResult, St
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     let data = match body.get("data") {
         Some(d) => d,
@@ -294,7 +298,10 @@ async fn query_openrouter_at(base_url: &str, api_key: &str) -> Result<UsageResul
         .timeout(Duration::from_secs(15));
 
     match send_for_json(request).await? {
-        JsonReply::Body(body) => Ok(parse_openrouter_credits_balance(&body)),
+        JsonReply::Body(body) => {
+            native_usage::json(&body);
+            Ok(parse_openrouter_credits_balance(&body))
+        }
         JsonReply::Denied(status) if status == reqwest::StatusCode::FORBIDDEN => {
             query_openrouter_key(base_url, api_key).await
         }
@@ -316,6 +323,7 @@ async fn query_openrouter_key(base_url: &str, api_key: &str) -> Result<UsageResu
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_openrouter_key_balance(&body))
 }
@@ -425,6 +433,7 @@ async fn query_novita(api_key: &str) -> Result<UsageResult, String> {
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_novita_balance(&body))
 }
@@ -482,6 +491,7 @@ async fn query_88api(origin: &str, api_key: &str) -> Result<UsageResult, String>
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_88api_balance(&body))
 }
@@ -585,6 +595,7 @@ pub(crate) async fn query_zhipu_balance(
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_zhipu_balance(&body, is_cn))
 }
@@ -643,6 +654,7 @@ async fn query_mimo(api_key: &str) -> Result<UsageResult, String> {
         JsonReply::Denied(status) => return Ok(make_auth_error(status)),
         JsonReply::Failed(message) => return Ok(make_error(message)),
     };
+    native_usage::json(&body);
 
     Ok(parse_mimo_balance(&body))
 }
@@ -733,6 +745,7 @@ pub async fn get_balance(base_url: &str, api_key: &str) -> Result<UsageResult, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::api_key_vars::{resolve, unauthorized::CredentialUse};
     use serde_json::json;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex, Once};
@@ -793,6 +806,34 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_observer_accepts_only_http_401_or_top_level_code_401() {
+        const NAME: &str = "BALANCE_REJECTION_TEST";
+        const TEMPLATE: &str = "{{BALANCE_REJECTION_TEST}}";
+        resolve::cache_set(NAME, true, Some("sent-key"));
+        let credential = CredentialUse::capture(TEMPLATE, "sent-key").unwrap();
+
+        native_usage::scope(Some(credential.clone()), async {
+            native_usage::status(reqwest::StatusCode::FORBIDDEN);
+            native_usage::json(&json!({"error": {"code": 401}}));
+            // A 403 envelope without top-level code 401 stays rejected by the
+            // original endpoint but cannot rotate this dynamic key.
+            native_usage::bytes(br#"{"code":403,"message":"forbidden"}"#);
+        })
+        .await;
+        assert!(!resolve::rejection_pending(NAME));
+
+        native_usage::scope(Some(credential), async {
+            // This is the body observation used by a non-success HTTP 500
+            // path after its response is already read for the existing error.
+            native_usage::bytes(br#"{"code":"401","message":"expired"}"#);
+        })
+        .await;
+        assert!(resolve::rejection_pending(NAME));
+        resolve::cache_set(NAME, false, Some("sent-key"));
     }
 
     #[test]

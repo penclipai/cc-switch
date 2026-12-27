@@ -981,11 +981,83 @@ fn save_paths_and_commit<T>(
 /// Seed a newly encountered profile once. Keep the receipt beside the native profiles, rather
 /// than in the cloud-synced database: deleting every managed node in DSH must not cause a later
 /// startup to restore it. Profiles, credentials and the receipt are committed together.
+#[cfg(test)]
 pub(crate) fn initialize_profiles(
     providers: &IndexMap<String, Value>,
     servers: &IndexMap<String, Value>,
 ) -> Result<(), AppError> {
-    initialize_profiles_and_commit(providers, servers, || Ok(()))
+    initialize_profiles_with_resolver(providers, servers, |_, config| Ok(config.clone()))
+}
+
+pub(crate) fn initialize_profiles_with_resolver(
+    providers: &IndexMap<String, Value>,
+    servers: &IndexMap<String, Value>,
+    resolve_provider: impl Fn(&str, &Value) -> Result<Value, AppError>,
+) -> Result<(), AppError> {
+    initialize_profiles_and_commit(providers, servers, resolve_provider, || Ok(()))
+}
+
+/// Update an existing DSH provider across only the existing profiles
+/// that still contain it, without creating missing files or resurrecting removed entries.
+pub(crate) fn replace_provider_if_present(id: &str, config: Value) -> Result<bool, AppError> {
+    let existing_paths: Vec<PathBuf> = target_paths()
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+    if existing_paths.is_empty() {
+        return Ok(false);
+    }
+    let mut files = vec![credentials_path()];
+    files.extend(existing_paths.iter().cloned());
+    let updated = std::cell::Cell::new(false);
+    edit_files_and_commit(
+        &files,
+        |texts| {
+            let profile_texts = &texts[1..];
+            let mut present_indices = Vec::new();
+            for (i, text) in profile_texts.iter().enumerate() {
+                if existing_provider_node(text, id)?.is_some() {
+                    present_indices.push(i);
+                }
+            }
+            if present_indices.is_empty() {
+                updated.set(false);
+                return Ok(texts.to_vec());
+            }
+            let auth_idx = authoritative_index(&existing_paths);
+            let ref_idx = if present_indices.contains(&auth_idx) {
+                auth_idx
+            } else {
+                present_indices[0]
+            };
+            let source = existing_provider_node(&profile_texts[ref_idx], id)?.unwrap();
+            for &i in &present_indices {
+                if i == ref_idx {
+                    continue;
+                }
+                if existing_provider_node(&profile_texts[i], id)?
+                    .is_some_and(|copy| copy != source)
+                {
+                    return Err(diverged_provider_error(
+                        id,
+                        existing_paths.get(i),
+                        existing_paths.get(ref_idx),
+                    ));
+                }
+            }
+            let (credentials, native) = native_provider(id, &config, &texts[0])?;
+            let mut next = texts.to_vec();
+            next[0] = credentials;
+            for i in present_indices {
+                let text = update_provider(&next[1 + i], id, Some(native.clone()), false)?;
+                next[1 + i] =
+                    restore_headless_credentials(&existing_paths[i], &text, &native, &next[0])?;
+            }
+            updated.set(true);
+            Ok(next)
+        },
+        || Ok(updated.get()),
+    )
 }
 
 /// Whether some target profile has not been seeded yet. Lets a caller that can't build the full
@@ -1013,6 +1085,7 @@ fn parse_profile_receipt(text: &str) -> Result<Vec<String>, AppError> {
 fn initialize_profiles_and_commit<T>(
     providers: &IndexMap<String, Value>,
     servers: &IndexMap<String, Value>,
+    resolve_provider: impl Fn(&str, &Value) -> Result<Value, AppError>,
     commit: impl FnOnce() -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     if providers.is_empty() && servers.is_empty() {
@@ -1037,6 +1110,7 @@ fn initialize_profiles_and_commit<T>(
         |texts| {
             let mut initialized = parse_receipt(&texts[profiles.len() + 1])?;
             let mut next = texts.to_vec();
+            let mut resolved_natives: IndexMap<&str, Value> = IndexMap::new();
             for (index, path) in profiles.iter().enumerate() {
                 let name = profile_name(path);
                 if initialized.contains(&name) {
@@ -1072,11 +1146,17 @@ fn initialize_profiles_and_commit<T>(
                         }
                         let native = match native {
                             Some(native) => native,
-                            None => {
-                                let (credentials, native) = native_provider(id, config, &next[0])?;
-                                next[0] = credentials;
-                                native
-                            }
+                            None => match resolved_natives.get(id.as_str()) {
+                                Some(cached) => cached.clone(),
+                                None => {
+                                    let resolved = resolve_provider(id, config)?;
+                                    let (credentials, native) =
+                                        native_provider(id, &resolved, &next[0])?;
+                                    next[0] = credentials;
+                                    resolved_natives.insert(id.as_str(), native.clone());
+                                    native
+                                }
+                            },
                         };
                         let text =
                             update_provider(&next[index + 1], id, Some(native.clone()), true)?;
@@ -2720,9 +2800,12 @@ mod tests {
         let providers = IndexMap::from([("gateway".into(), editor_config())]);
         let servers = IndexMap::from([("fetch".into(), json!({"command":"node"}))]);
         let receipt = data_dir().join(".cc-switch-profile-sync.json");
-        let result = initialize_profiles_and_commit(&providers, &servers, || {
-            Err::<(), _>(AppError::Database("injected".into()))
-        });
+        let result = initialize_profiles_and_commit(
+            &providers,
+            &servers,
+            |_, config| Ok(config.clone()),
+            || Err::<(), _>(AppError::Database("injected".into())),
+        );
         assert!(result.is_err());
         assert!(!receipt.exists());
         assert!(!credentials_path().exists());
@@ -3211,5 +3294,65 @@ mod tests {
             desktop_appimage(tmp.path()),
             Some((fs::canonicalize(&image).unwrap(), None))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn initialize_profiles_with_resolver_resolves_lazily_and_defers_on_error() {
+        let home = DshHome::new();
+        let root = home.dir.path();
+        init_profiles(root, &["web"]);
+
+        let mut config = editor_config();
+        config["options"]["apiKey"] = json!("{{DSH_LAZY_KEY}}");
+        let providers = IndexMap::from([("gateway".into(), config)]);
+        let servers = IndexMap::new();
+        let receipt = root.join(".cc-switch-profile-sync.json");
+        let credentials = root.join(".credentials.yaml");
+
+        let err = initialize_profiles_with_resolver(&providers, &servers, |_, _| {
+            Err(AppError::Message("expired key".into()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("expired key"), "{err}");
+        assert!(
+            !receipt.exists(),
+            "receipt must not be written when resolver fails"
+        );
+        assert!(
+            !read_text(&profile_path("web")).unwrap().contains("gateway"),
+            "failed initialization must not write provider to web profile"
+        );
+
+        let calls = std::cell::Cell::new(0usize);
+        initialize_profiles_with_resolver(&providers, &servers, |id, value| {
+            calls.set(calls.get() + 1);
+            assert_eq!(id, "gateway");
+            let mut resolved = value.clone();
+            resolved["options"]["apiKey"] = json!("resolved-dsh-secret");
+            Ok(resolved)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(receipt.exists());
+        let creds_text = fs::read_to_string(&credentials).unwrap();
+        assert!(creds_text.contains("resolved-dsh-secret"), "{creds_text}");
+        assert!(!creds_text.contains("{{DSH_LAZY_KEY}}"), "{creds_text}");
+
+        init_profiles(root, &["headless"]);
+        let second_calls = std::cell::Cell::new(0usize);
+        initialize_profiles_with_resolver(&providers, &servers, |_, _| {
+            second_calls.set(second_calls.get() + 1);
+            Err(AppError::Message("resolver should not run".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            second_calls.get(),
+            0,
+            "copying an existing native node into a new profile must skip resolver"
+        );
+        assert!(read_text(&profile_path("headless"))
+            .unwrap()
+            .contains("gateway"));
     }
 }

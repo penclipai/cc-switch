@@ -850,6 +850,30 @@ pub(crate) fn change_and_commit<T>(
     write_and_commit(&path, before.as_deref(), after.as_bytes(), || commit(old))
 }
 
+/// Replace an existing provider under `MODELS_LOCK`, invoking `plan` only when the
+/// entry is actually present so drafts with unresolved references can still be saved.
+pub(crate) fn replace_if_present_and_commit<T>(
+    id: &str,
+    plan: impl FnOnce(&Value) -> Result<Value, AppError>,
+    commit: impl FnOnce(Option<Value>) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
+    let path = get_omp_models_path()?;
+    let (before, text) = read_text(&path)?;
+    let native = providers(&parse(&text).map_err(|_| manual_edit())?)?;
+    let Some(old) = native.get(id).cloned() else {
+        return commit(None);
+    };
+    if before.is_none() && path.with_file_name("models.json").exists() {
+        return Err(AppError::Config("omp.errors.legacyModelsJson".into()));
+    }
+    let next = plan(&old)?;
+    let after = edit_provider(&text, id, Some(&next))?;
+    write_and_commit(&path, before.as_deref(), after.as_bytes(), || {
+        commit(Some(old))
+    })
+}
+
 pub(crate) fn provider_base_url(config: &Value) -> Result<String, AppError> {
     fn nonempty(value: Option<&Value>) -> Option<&str> {
         value.and_then(Value::as_str).filter(|s| !s.is_empty())

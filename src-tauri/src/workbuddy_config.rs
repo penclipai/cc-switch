@@ -25,7 +25,10 @@ use serde_json::{Map, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+
+static MODELS_LOCK: Mutex<()> = Mutex::new(());
 
 impl WorkBuddyEdition {
     pub const ALL: [Self; 2] = [Self::Cn, Self::Global];
@@ -1022,11 +1025,13 @@ fn model_owners_at(path: &Path) -> Result<Vec<WorkBuddyModelOwner>, AppError> {
 }
 
 pub(crate) fn set_provider(id: &str, config: &Value) -> Result<(), AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
     validate_provider(config)?;
     update(&config_path(), id, Some(config))
 }
 
 pub(crate) fn remove_provider(id: &str) -> Result<(), AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
     let path = config_path();
     if !path.exists() {
         return Ok(());
@@ -1036,13 +1041,8 @@ pub(crate) fn remove_provider(id: &str) -> Result<(), AppError> {
 
 /// 删除供应商时清理两个版本的 models.json（跨版本共用卡片，切到另一版再删也要清掉原版里的 Key）。
 pub(crate) fn remove_provider_from_all_editions(id: &str) -> Result<(), AppError> {
-    let mut paths = Vec::new();
-    for edition in WorkBuddyEdition::ALL {
-        let path = config_path_for(edition);
-        if path.exists() && !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
+    let paths = existing_edition_paths();
     // 先校验所有文件可读可解析，再写入，避免删完一个才发现另一个损坏导致半删。
     for path in &paths {
         let _ = models_of(&read(path)?)?;
@@ -1051,6 +1051,54 @@ pub(crate) fn remove_provider_from_all_editions(id: &str) -> Result<(), AppError
         update(path, id, None)?;
     }
     Ok(())
+}
+
+fn existing_edition_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for edition in WorkBuddyEdition::ALL {
+        let path = config_path_for(edition);
+        if path.exists() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+pub(crate) fn has_provider_in_any_edition(id: &str) -> Result<bool, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
+    for path in existing_edition_paths() {
+        if models_of(&read(&path)?)?
+            .iter()
+            .any(|model| owner_of(model) == Some(id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn replace_provider_if_present_in_all_editions(
+    id: &str,
+    config: &Value,
+) -> Result<bool, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&MODELS_LOCK);
+    let mut matched = Vec::new();
+    for path in existing_edition_paths() {
+        if models_of(&read(&path)?)?
+            .iter()
+            .any(|model| owner_of(model) == Some(id))
+        {
+            matched.push(path);
+        }
+    }
+    if matched.is_empty() {
+        return Ok(false);
+    }
+    validate_provider(config)?;
+    for path in &matched {
+        update(path, id, Some(config))?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -42,6 +42,16 @@ fn sync_native(state: &AppState) -> Result<usize, AppError> {
             provider.icon = Some("omp".into());
             provider
         });
+        let config = if saved.contains_key(&id) {
+            crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                &AppType::Omp,
+                &provider.settings_config,
+                &config,
+            )
+            .unwrap_or(config)
+        } else {
+            config
+        };
         if saved.contains_key(&id) && provider.settings_config == config {
             continue;
         }
@@ -70,16 +80,21 @@ pub(super) fn add(
         return Err(AppError::Config("omp.errors.duplicateProvider".into()));
     }
     let commit = |_| {
-        state.db.save_provider(&AppType::Omp, &provider)?;
+        state.db.save_provider_from_user(&AppType::Omp, &provider)?;
         Ok(true)
     };
     if add_to_live {
-        omp_config::change_and_commit(
-            &provider.id,
-            Some(&provider.settings_config),
-            Change::Insert,
-            commit,
-        )
+        crate::services::api_key_vars::ensure_provider_switchable(
+            &state.db,
+            &AppType::Omp,
+            &provider.settings_config,
+        )?;
+        let native = crate::services::api_key_vars::resolve::resolve_settings(
+            &AppType::Omp,
+            &provider.settings_config,
+        )?
+        .into_owned();
+        omp_config::change_and_commit(&provider.id, Some(&native), Change::Insert, commit)
     } else {
         if omp_config::get_providers()?.contains_key(&provider.id) {
             return Err(AppError::Config("omp.errors.duplicateProvider".into()));
@@ -106,12 +121,22 @@ pub(super) fn update(
         }
         return super::pi_family::rename(state, &AppType::Omp, &original_id, &provider);
     }
-    omp_config::change_and_commit(
+    omp_config::replace_if_present_and_commit(
         &provider.id,
-        Some(&provider.settings_config),
-        Change::ReplaceIfPresent,
         |_| {
-            state.db.save_provider(&AppType::Omp, &provider)?;
+            crate::services::api_key_vars::ensure_provider_switchable(
+                &state.db,
+                &AppType::Omp,
+                &provider.settings_config,
+            )?;
+            Ok(crate::services::api_key_vars::resolve::resolve_settings(
+                &AppType::Omp,
+                &provider.settings_config,
+            )?
+            .into_owned())
+        },
+        |_| {
+            state.db.save_provider_from_user(&AppType::Omp, &provider)?;
             Ok(true)
         },
     )
@@ -130,7 +155,13 @@ pub(super) fn remove(state: &AppState, id: &str) -> Result<(), AppError> {
         .ok_or_else(|| AppError::Config("omp.errors.providerMissing".into()))?;
     omp_config::change_and_commit(id, None, Change::Remove, |old| {
         if let Some(config) = old {
-            provider.settings_config = config;
+            provider.settings_config =
+                crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                    &AppType::Omp,
+                    &provider.settings_config,
+                    &config,
+                )
+                .unwrap_or(config);
             state.db.save_provider(&AppType::Omp, &provider)?;
         }
         Ok(())
@@ -142,14 +173,48 @@ pub(super) fn enable(state: &AppState, id: &str) -> Result<SwitchResult, AppErro
         .db
         .get_provider_by_id(id, &AppType::Omp)?
         .ok_or_else(|| AppError::Config("omp.errors.providerMissing".into()))?;
+    crate::services::api_key_vars::ensure_provider_switchable(
+        &state.db,
+        &AppType::Omp,
+        &provider.settings_config,
+    )?;
     if let Some(native) = omp_config::get_providers()?.get(id) {
-        provider.settings_config = native.clone();
+        provider.settings_config =
+            crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                &AppType::Omp,
+                &provider.settings_config,
+                native,
+            )
+            .unwrap_or_else(|| native.clone());
         state.db.save_provider(&AppType::Omp, &provider)?;
         return Ok(SwitchResult::default());
     }
     ProviderService::validate_provider_settings(&AppType::Omp, &provider)?;
-    omp_config::change_and_commit(id, Some(&provider.settings_config), Change::Insert, |_| {
+    let native = crate::services::api_key_vars::resolve::resolve_settings(
+        &AppType::Omp,
+        &provider.settings_config,
+    )?
+    .into_owned();
+    omp_config::change_and_commit(id, Some(&native), Change::Insert, |_| {
         Ok(SwitchResult::default())
+    })
+}
+
+pub(crate) fn refresh_existing(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let _guard = futures::executor::block_on(state.proxy_service.lock_switch_for_app("omp"));
+    let Some(provider) = state.db.get_provider_by_id(id, &AppType::Omp)? else {
+        return Ok(false);
+    };
+    if !omp_config::get_providers()?.contains_key(id) {
+        return Ok(false);
+    }
+    let native = crate::services::api_key_vars::resolve::resolve_settings(
+        &AppType::Omp,
+        &provider.settings_config,
+    )?
+    .into_owned();
+    omp_config::change_and_commit(id, Some(&native), Change::ReplaceIfPresent, |old| {
+        Ok(old.is_some())
     })
 }
 

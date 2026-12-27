@@ -24,10 +24,12 @@ pub(crate) async fn send_for_json(request: RequestBuilder) -> Result<JsonReply, 
 
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        crate::services::api_key_vars::unauthorized::native_usage::auth_error(resp).await;
         return Ok(JsonReply::Denied(status));
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        crate::services::api_key_vars::unauthorized::native_usage::bytes(body.as_bytes());
         return Ok(JsonReply::Failed(format!(
             "API error (HTTP {status}): {body}"
         )));

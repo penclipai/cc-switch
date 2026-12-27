@@ -169,7 +169,13 @@ fn sync_custom(
         }
         let before = provider.clone();
         if let Some(config) = native.get(id) {
-            provider.settings_config = config.clone();
+            provider.settings_config =
+                crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                    &APP,
+                    &before.settings_config,
+                    config,
+                )
+                .unwrap_or_else(|| config.clone());
             if let Some(name) = config
                 .get("displayName")
                 .and_then(Value::as_str)
@@ -286,13 +292,23 @@ pub(super) fn add(
     ensure_unused(state, edition, &provider.id)?;
     ProviderService::set_provider_live_config_managed(&mut provider, add_to_live);
     let commit = || {
-        state.db.save_provider(&APP, &provider)?;
+        state.db.save_provider_from_user(&APP, &provider)?;
         Ok(true)
     };
     if !add_to_live {
         return commit();
     }
-    let (id, config) = (provider.id.clone(), provider.settings_config.clone());
+    crate::services::api_key_vars::ensure_provider_switchable(
+        &state.db,
+        &APP,
+        &provider.settings_config,
+    )?;
+    let config = crate::services::api_key_vars::resolve::resolve_settings(
+        &APP,
+        &provider.settings_config,
+    )?
+    .into_owned();
+    let id = provider.id.clone();
     qoder_models::change_and_commit(
         edition,
         |document| qoder_models::put_provider_in(document, &id, config),
@@ -333,17 +349,33 @@ pub(super) fn update(
     let native = qoder_models::providers(edition)?;
     let live = native.contains_key(&id);
     ProviderService::set_provider_live_config_managed(&mut provider, live);
+    let resolved_for_compare = live.then(|| {
+        crate::services::api_key_vars::resolve::resolve_settings_lossy(
+            &APP,
+            &provider.settings_config,
+        )
+        .into_owned()
+    });
     // 只改了名字以外的卡片信息（如用量脚本）时不碰文件
-    if !live || native.get(&id) == Some(&provider.settings_config) {
-        state.db.save_provider(&APP, &provider)?;
+    if !live || native.get(&id) == resolved_for_compare.as_ref() {
+        state.db.save_provider_from_user(&APP, &provider)?;
         return Ok(true);
     }
-    let config = provider.settings_config.clone();
+    crate::services::api_key_vars::ensure_provider_switchable(
+        &state.db,
+        &APP,
+        &provider.settings_config,
+    )?;
+    let config = crate::services::api_key_vars::resolve::resolve_settings(
+        &APP,
+        &provider.settings_config,
+    )?
+    .into_owned();
     qoder_models::change_and_commit(
         edition,
         |document| qoder_models::put_provider_in(document, &id, config),
         || {
-            state.db.save_provider(&APP, &provider)?;
+            state.db.save_provider_from_user(&APP, &provider)?;
             Ok(true)
         },
     )
@@ -382,11 +414,26 @@ pub(super) fn add_to_live(state: &AppState, id: &str) -> Result<(), AppError> {
     let edition = qoder_config::current_edition();
     ProviderService::set_provider_live_config_managed(&mut provider, true);
     if let Some(native) = qoder_models::providers(edition)?.get(id) {
-        provider.settings_config = native.clone();
+        provider.settings_config =
+            crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                &APP,
+                &provider.settings_config,
+                native,
+            )
+            .unwrap_or_else(|| native.clone());
         return state.db.save_provider(&APP, &provider);
     }
     qoder_models::validate_provider(id, &provider.settings_config)?;
-    let config = provider.settings_config.clone();
+    crate::services::api_key_vars::ensure_provider_switchable(
+        &state.db,
+        &APP,
+        &provider.settings_config,
+    )?;
+    let config = crate::services::api_key_vars::resolve::resolve_settings(
+        &APP,
+        &provider.settings_config,
+    )?
+    .into_owned();
     qoder_models::change_and_commit(
         edition,
         |document| qoder_models::put_provider_in(document, id, config),
@@ -416,7 +463,13 @@ pub(super) fn remove(state: &AppState, id: &str) -> Result<(), AppError> {
         },
         || {
             if let Some(config) = removed.borrow_mut().take() {
-                provider.settings_config = config;
+                provider.settings_config =
+                    crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+                        &APP,
+                        &provider.settings_config,
+                        &config,
+                    )
+                    .unwrap_or(config);
             }
             ProviderService::set_provider_live_config_managed(&mut provider, false);
             state.db.save_provider(&APP, &provider)
@@ -458,16 +511,31 @@ pub(crate) fn set_default(state: &AppState, id: &str, model: Option<&str>) -> Re
             .to_string(),
     };
     let in_file = native.contains_key(id);
-    if !in_file {
+    let config_to_write = if !in_file {
         qoder_models::validate_provider(id, &config)?;
-    }
-    provider.settings_config = config.clone();
+        crate::services::api_key_vars::ensure_provider_switchable(&state.db, &APP, &config)?;
+        Some(
+            crate::services::api_key_vars::resolve::resolve_settings(&APP, &config)?.into_owned(),
+        )
+    } else {
+        None
+    };
+    provider.settings_config = if in_file {
+        crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+            &APP,
+            &provider.settings_config,
+            &config,
+        )
+        .unwrap_or(config)
+    } else {
+        config
+    };
     ProviderService::set_provider_live_config_managed(&mut provider, true);
     qoder_models::change_and_commit(
         edition,
         |document| {
-            if !in_file {
-                qoder_models::put_provider_in(document, id, config)?;
+            if let Some(resolved) = config_to_write {
+                qoder_models::put_provider_in(document, id, resolved)?;
             }
             qoder_models::set_model_in(document, &format!("{id}/{model}"))
         },
@@ -505,6 +573,37 @@ pub(crate) fn without_hidden_accounts(
         .unwrap_or_default();
     rows.retain(|id, provider| !is_official(provider) || visible.contains(id));
     rows
+}
+
+/// Refresh an existing Qoder provider across both Global and CN editions without
+/// creating missing files or adding entries that were removed externally.
+pub(crate) fn refresh_existing(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let _guard = lock(state);
+    let Some(provider) = state.db.get_provider_by_id(id, &APP)? else {
+        return Ok(false);
+    };
+    if is_official(&provider) {
+        return Ok(false);
+    }
+    let mut live_editions = Vec::new();
+    for edition in QoderEdition::ALL {
+        if qoder_models::has_provider(edition, id)? {
+            live_editions.push(edition);
+        }
+    }
+    if live_editions.is_empty() {
+        return Ok(false);
+    }
+    let resolved = crate::services::api_key_vars::resolve::resolve_settings(
+        &APP,
+        &provider.settings_config,
+    )?
+    .into_owned();
+    let mut updated = false;
+    for edition in live_editions {
+        updated |= qoder_models::replace_provider_if_present(edition, id, resolved.clone())?;
+    }
+    Ok(updated)
 }
 
 /// 授权中心删号时连同它的官方卡一起删。

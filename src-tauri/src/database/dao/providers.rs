@@ -22,6 +22,26 @@ type OmoProviderRow = (
     String,
 );
 
+/// API Key 变量写回保护：派生的客户端配置回读以数据库模板为准。
+fn guard_key_refs(
+    app_type: &AppType,
+    old_json: &str,
+    new: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if !old_json.contains("{{") {
+        return None;
+    }
+    let old: serde_json::Value = serde_json::from_str(old_json).ok()?;
+    let restored = crate::services::api_key_vars::resolve::preserve_refs_from_stored_template(
+        app_type, &old, new,
+    )?;
+    log::info!(
+        "[ApiKeyVars] {} 供应商配置写回时保留了变量引用模板",
+        app_type.as_str()
+    );
+    Some(restored)
+}
+
 const PROVIDER_SELECT: &str = "SELECT id, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, in_failover_queue FROM providers";
 
 /// 按 [`PROVIDER_SELECT`] 的列序（`id, name, settings_config, website_url, category, created_at, sort_index, notes, icon,
@@ -415,7 +435,52 @@ impl Database {
         tx.commit().map_err(|e| AppError::Database(e.to_string()))
     }
 
+    /// Save a provider reconstructed from a client config or another derived
+    /// source. If the stored row contains an API-key variable template, retain
+    /// that template instead of persisting the resolved live value.
     pub fn save_provider(&self, app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
+        self.save_provider_inner(app_type, provider, true)
+    }
+
+    /// Save an explicit edit made by the user. A literal key is intentional
+    /// here, including when it happens to equal a current or historical value
+    /// of an API-key variable, so it must be allowed to detach the reference.
+    pub fn save_provider_from_user(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
+        self.save_provider_inner(app_type, provider, false)
+    }
+
+    /// Restore a previously captured database row exactly. This is used after
+    /// a not-yet-published live write fails, so the current stored row must
+    /// not influence the snapshot through native-readback template recovery.
+    pub fn restore_provider_snapshot(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
+        self.save_provider_inner(app_type, provider, false)
+    }
+
+    /// Persist an authoritative synchronization projection. Unlike a native
+    /// client readback, the supplied settings are intentional and may detach a
+    /// stored API-key-variable template in favor of an explicit literal.
+    pub fn save_provider_from_synchronization(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
+        self.save_provider_inner(app_type, provider, false)
+    }
+
+    fn save_provider_inner(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        preserve_key_refs: bool,
+    ) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn
             .transaction()
@@ -426,17 +491,26 @@ impl Database {
         let mut meta_json = serde_json::to_string(&meta_clone)
             .map_err(|e| AppError::Database(format!("Failed to serialize meta: {e}")))?;
 
-        let existing: Option<(bool, bool, String)> = tx
+        let existing: Option<(bool, bool, String, String)> = tx
             .query_row(
-                "SELECT is_current, in_failover_queue, meta FROM providers WHERE id = ?1 AND app_type = ?2",
+                "SELECT is_current, in_failover_queue, settings_config, meta FROM providers WHERE id = ?1 AND app_type = ?2",
                 params![provider.id, app_type],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .ok();
 
         let is_update = existing.is_some();
+        // 写回保护：库里是 `{{NAME}}`、新值是该变量的值（从 live 读回）时保留模板
+        let guarded = preserve_key_refs
+            .then(|| {
+                existing.as_ref().and_then(|(_, _, old, _)| {
+                    guard_key_refs(app_type, old, &provider.settings_config)
+                })
+            })
+            .flatten();
+        let settings_config = guarded.as_ref().unwrap_or(&provider.settings_config);
         let (is_current, in_failover_queue) = match existing {
-            Some((current, queued, stored_meta)) => {
+            Some((current, queued, _, stored_meta)) => {
                 // Metadata contains HashMaps (headers/model routes), whose key
                 // order can change after every read. Keep equivalent stored JSON
                 // so the no-op UPDATE predicate does not emit a spurious change.
@@ -483,7 +557,7 @@ impl Database {
                        OR in_failover_queue IS NOT ?12)",
                 params![
                     provider.name,
-                    serde_json::to_string(&provider.settings_config).map_err(|e| {
+                    serde_json::to_string(settings_config).map_err(|e| {
                         AppError::Database(format!("Failed to serialize settings_config: {e}"))
                     })?,
                     provider.website_url,
@@ -663,6 +737,18 @@ impl Database {
         settings_config: &serde_json::Value,
     ) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
+        let old: Option<String> = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = ?1 AND app_type = ?2",
+                params![provider_id, app_type],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let guarded = old
+            .as_deref()
+            .and_then(|old| guard_key_refs(app_type, old, settings_config));
+        let settings_config = guarded.as_ref().unwrap_or(settings_config);
         conn.execute(
             "UPDATE providers SET settings_config = ?1 WHERE id = ?2 AND app_type = ?3",
             params![

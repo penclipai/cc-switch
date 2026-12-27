@@ -23,6 +23,8 @@ interface ApiKeySectionProps {
   required?: boolean;
   isPartner?: boolean;
   partnerPromotionKey?: string;
+  /** 允许 `{{NAME}}` 引用 API Key 变量 */
+  allowVarRef?: boolean;
   /** 输入框下方的说明；有推广语时让位给推广语 */
   hint?: ReactNode;
 }
@@ -39,6 +41,7 @@ export function ApiKeySection({
   disabled,
   required = false,
   partnerPromotionKey,
+  allowVarRef = true,
   hint,
   error,
 }: ApiKeySectionProps) {
@@ -83,6 +86,7 @@ export function ApiKeySection({
       }
       disabled={isDisabled}
       required={isRequired}
+      allowVarRef={allowVarRef && !isDisabled}
       labelAside={
         showLink ? (
           <a

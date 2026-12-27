@@ -6384,6 +6384,237 @@ mod bookkeeping {
         assert_eq!(books(&fwd).await, untouched());
         assert!(breaker_untouched(&fwd, "kimi").await);
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unauthorized_json_observer_signals_the_matched_variable_and_preserves_body() {
+        const NAME: &str = "FORWARDER_UNAUTHORIZED_JSON";
+        const KEY: &str = "forwarder-dynamic-key";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let credential = CredentialUse::capture(&format!("{{{{{NAME}}}}}"), KEY)
+            .expect("the selected dynamic key should be captured");
+        let response = ProxyResponse::buffered(
+            StatusCode::OK,
+            http::HeaderMap::new(),
+            Bytes::from_static(br#"{"code":401,"message":"expired key"}"#),
+        );
+
+        let body = observe_json_unauthorized_response(response, credential)
+            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+            .await
+            .expect("the response body remains readable");
+
+        assert_eq!(
+            body,
+            Bytes::from_static(br#"{"code":401,"message":"expired key"}"#)
+        );
+        assert!(crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unauthorized_json_observer_does_not_signal_an_invalid_json_suffix() {
+        const NAME: &str = "FORWARDER_UNAUTHORIZED_JSON_INVALID";
+        const KEY: &str = "forwarder-dynamic-key-invalid";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let credential = CredentialUse::capture(&format!("{{{{{NAME}}}}}"), KEY)
+            .expect("the selected dynamic key should be captured");
+        let body = Bytes::from_static(br#"{"code":401} trailing"#);
+        let response =
+            ProxyResponse::buffered(StatusCode::OK, http::HeaderMap::new(), body.clone());
+
+        let forwarded = observe_json_unauthorized_response(response, credential)
+            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+            .await
+            .expect("the response body remains readable");
+
+        assert_eq!(forwarded, body);
+        assert!(!crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unauthorized_json_observer_accepts_normal_json_larger_than_64_kib() {
+        const NAME: &str = "FORWARDER_UNAUTHORIZED_JSON_LARGE";
+        const KEY: &str = "forwarder-large-dynamic-key";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let credential = CredentialUse::capture(&format!("{{{{{NAME}}}}}"), KEY)
+            .expect("the selected dynamic key should be captured");
+        let message = "x".repeat(80 * 1024);
+        let body = Bytes::from(serde_json::json!({ "code": 401, "message": message }).to_string());
+        let response =
+            ProxyResponse::buffered(StatusCode::OK, http::HeaderMap::new(), body.clone());
+
+        let forwarded = observe_json_unauthorized_response(response, credential)
+            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+            .await
+            .expect("the large response body remains readable");
+
+        assert_eq!(forwarded, body);
+        assert!(crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+    }
+
+    async fn unauthorized_loopback(status: StatusCode, body: String) -> String {
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move {
+                (
+                    status,
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        });
+        serve_upstream(app).await
+    }
+
+    fn dynamic_claude_provider(base_url: String, key: &str, selected_key: &str) -> Provider {
+        let mut provider = test_provider_with_type(None);
+        let mut env = serde_json::Map::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".to_string(),
+            serde_json::Value::String(base_url),
+        );
+        env.insert(
+            selected_key.to_string(),
+            serde_json::Value::String(key.to_string()),
+        );
+        provider.settings_config = serde_json::json!({ "env": env });
+        provider
+    }
+
+    async fn forward_dynamic_claude(provider: Provider) -> Result<ForwardResult, ForwardError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        test_forwarder(Duration::ZERO, Duration::ZERO)
+            .forward_with_retry(
+                &AppType::Claude,
+                http::Method::POST,
+                "/v1/messages",
+                super::wire_body(serde_json::json!({ "model": "test", "messages": [], "max_tokens": 1 })),
+                http::HeaderMap::new(),
+                Extensions::new(),
+                &[provider],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn forwarder_http_401_signals_only_the_selected_dynamic_variable() {
+        const NAME: &str = "FORWARDER_HTTP_401";
+        const KEY: &str = "forwarder-http-401-key";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let endpoint = unauthorized_loopback(StatusCode::UNAUTHORIZED, "denied".to_string()).await;
+        let provider =
+            dynamic_claude_provider(endpoint, &format!("{{{{{NAME}}}}}"), "ANTHROPIC_API_KEY");
+
+        let error = match forward_dynamic_claude(provider).await {
+            Err(error) => error,
+            Ok(_) => panic!("the HTTP 401 should reach the normal error path"),
+        };
+
+        assert!(matches!(
+            error.error,
+            ProxyError::UpstreamError { status: 401, .. }
+        ));
+        assert!(crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn forwarder_2xx_json_401_signals_but_403_does_not() {
+        const NAME: &str = "FORWARDER_JSON_401";
+        const KEY: &str = "forwarder-json-401-key";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let endpoint = unauthorized_loopback(
+            StatusCode::OK,
+            serde_json::json!({ "code": 401, "message": "expired" }).to_string(),
+        )
+        .await;
+        let provider =
+            dynamic_claude_provider(endpoint, &format!("{{{{{NAME}}}}}"), "ANTHROPIC_API_KEY");
+        let response = forward_dynamic_claude(provider)
+            .await
+            .unwrap_or_else(|error| panic!("unexpected forward failure: {}", error.error));
+        let body = response
+            .response
+            .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+            .await
+            .expect("the response body is forwarded");
+        assert_eq!(
+            body,
+            Bytes::from_static(br#"{"code":401,"message":"expired"}"#)
+        );
+        assert!(crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+
+        const FORBIDDEN_NAME: &str = "FORWARDER_HTTP_403";
+        const FORBIDDEN_KEY: &str = "forwarder-http-403-key";
+        crate::services::api_key_vars::resolve::cache_set(
+            FORBIDDEN_NAME,
+            true,
+            Some(FORBIDDEN_KEY),
+        );
+        let endpoint = unauthorized_loopback(StatusCode::FORBIDDEN, "forbidden".to_string()).await;
+        let provider = dynamic_claude_provider(
+            endpoint,
+            &format!("{{{{{FORBIDDEN_NAME}}}}}"),
+            "ANTHROPIC_API_KEY",
+        );
+        let error = match forward_dynamic_claude(provider).await {
+            Err(error) => error,
+            Ok(_) => panic!("the HTTP 403 should reach the normal error path"),
+        };
+        assert!(matches!(
+            error.error,
+            ProxyError::UpstreamError { status: 403, .. }
+        ));
+        assert!(!crate::services::api_key_vars::resolve::rejection_pending(
+            FORBIDDEN_NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(FORBIDDEN_NAME);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn forwarder_does_not_signal_an_unselected_dynamic_key() {
+        const NAME: &str = "FORWARDER_UNSELECTED_KEY";
+        const KEY: &str = "forwarder-unselected-key";
+        crate::services::api_key_vars::resolve::cache_set(NAME, true, Some(KEY));
+        let endpoint = unauthorized_loopback(StatusCode::UNAUTHORIZED, "denied".to_string()).await;
+        let mut provider =
+            dynamic_claude_provider(endpoint, "literal-selected-key", "ANTHROPIC_AUTH_TOKEN");
+        provider.settings_config["env"]["ANTHROPIC_API_KEY"] =
+            serde_json::Value::String(format!("{{{{{NAME}}}}}"));
+
+        let error = match forward_dynamic_claude(provider).await {
+            Err(error) => error,
+            Ok(_) => panic!("the HTTP 401 should reach the normal error path"),
+        };
+        assert!(matches!(
+            error.error,
+            ProxyError::UpstreamError { status: 401, .. }
+        ));
+        assert!(!crate::services::api_key_vars::resolve::rejection_pending(
+            NAME
+        ));
+        crate::services::api_key_vars::resolve::cache_remove(NAME);
+    }
+
 }
 
 fn wire_body(body: Value) -> ForwardBody {

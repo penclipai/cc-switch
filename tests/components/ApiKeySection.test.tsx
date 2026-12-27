@@ -1,7 +1,11 @@
-import { render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 import { ApiKeySection } from "@/components/providers/forms/shared/ApiKeySection";
+import { server } from "../msw/server";
 
 const { openExternal } = vi.hoisted(() => ({
   openExternal: vi.fn(() => Promise.resolve()),
@@ -135,5 +139,149 @@ describe("ApiKeySection", () => {
     expect(
       screen.queryByRole("button", { name: /common\.copy/ }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("ApiKeySection variable references", () => {
+  it("keeps the reference as plain text without flashing unknown while loading", () => {
+    renderSection({ value: "{{MY_KEY}}" });
+    const input = screen.getByDisplayValue("{{MY_KEY}}");
+    expect(input).toHaveAttribute("type", "text");
+    expect(screen.queryByTestId("api-key-ref-status")).toBeNull();
+  });
+
+  it("shows unknown once an empty variable list finishes loading", async () => {
+    server.use(
+      http.post("http://tauri.local/list_api_key_vars", () =>
+        HttpResponse.json([]),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ApiKeySection
+          value="{{MY_KEY}}"
+          onChange={() => {}}
+          category="third_party"
+          shouldShowLink
+          websiteUrl="https://example.com/keys"
+          partnerPromotionKey="kimi"
+        />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("api-key-ref-status")).toHaveTextContent(
+      "apiKeyVars.ref.unknown",
+    );
+  });
+
+  it("reveals partial variable syntax and supports keyboard autocomplete selection", async () => {
+    server.use(
+      http.post("http://tauri.local/list_api_key_vars", () =>
+        HttpResponse.json([
+          {
+            name: "ALPHA_KEY",
+            enabled: true,
+            scriptDir: "/scripts/alpha",
+            hasValue: true,
+            maskedValue: "sk-a…1234",
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+          {
+            name: "BETA_KEY",
+            enabled: true,
+            scriptDir: "/scripts/beta",
+            hasValue: false,
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+        ]),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const Controlled = () => {
+      const [val, setVal] = useState("{{");
+      return (
+        <QueryClientProvider client={client}>
+          <ApiKeySection
+            value={val}
+            onChange={setVal}
+            category="third_party"
+            shouldShowLink={false}
+            websiteUrl=""
+          />
+        </QueryClientProvider>
+      );
+    };
+    const user = userEvent.setup();
+    render(<Controlled />);
+    const input = screen.getByRole("combobox");
+    expect(input).toHaveAttribute("type", "text");
+    await user.click(input);
+    expect(await screen.findByRole("listbox")).toBeInTheDocument();
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => expect(input).toHaveValue("{{BETA_KEY}}"));
+  });
+
+  it("closes the autocomplete listbox on Escape", async () => {
+    server.use(
+      http.post("http://tauri.local/list_api_key_vars", () =>
+        HttpResponse.json([
+          {
+            name: "ALPHA_KEY",
+            enabled: true,
+            scriptDir: "/scripts/alpha",
+            hasValue: true,
+            maskedValue: "sk-a…1234",
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+        ]),
+      ),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <ApiKeySection
+          value="{{"
+          onChange={() => {}}
+          category="third_party"
+          shouldShowLink={false}
+          websiteUrl=""
+        />
+      </QueryClientProvider>,
+    );
+    const input = screen.getByRole("combobox");
+    await user.click(input);
+    expect(await screen.findByRole("listbox")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("does not show reference hints when references are not allowed", () => {
+    renderSection({ value: "{{MY_KEY}}", allowVarRef: false });
+    expect(screen.queryByTestId("api-key-ref-status")).toBeNull();
+    expect(screen.getByDisplayValue("{{MY_KEY}}")).toHaveAttribute(
+      "type",
+      "password",
+    );
+  });
+
+  it("keeps a disabled API Key input free of variable-reference UI", () => {
+    renderSection({ value: "{{MY_KEY}}", disabled: true });
+
+    expect(screen.queryByTestId("api-key-ref-status")).toBeNull();
+    expect(screen.getByDisplayValue("{{MY_KEY}}")).toBeDisabled();
+    expect(screen.getByDisplayValue("{{MY_KEY}}")).toHaveAttribute(
+      "type",
+      "password",
+    );
   });
 });

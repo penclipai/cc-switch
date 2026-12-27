@@ -374,6 +374,24 @@ describe("useProviderActions", () => {
     ]);
   });
 
+  it("does not misreport an API key variable refresh warning as a backfill failure", async () => {
+    switchProviderMutateAsync.mockResolvedValueOnce({
+      warnings: [
+        "api_key_var_refresh_failed: API Key 变量 MY_KEY 刷新失败: timeout",
+      ],
+    });
+    const { wrapper } = createWrapper();
+    const { result } = renderHook(() => useProviderActions("claude"), {
+      wrapper,
+    });
+    await act(async () => {
+      await result.current.switchProvider(
+        createProvider({ id: "claude-a", category: "custom" }),
+      );
+    });
+    expect(toastWarningMock).not.toHaveBeenCalled();
+  });
+
   it("does not infer a hot switch solely from the UI takeover flag", async () => {
     switchProviderMutateAsync.mockResolvedValueOnce({ warnings: [] });
     const { wrapper } = createWrapper();
@@ -858,9 +876,9 @@ describe("useProviderActions", () => {
       wrapper,
     });
 
-    await act(async () => {
-      await result.current.saveUsageScript(provider, script);
-    });
+    await expect(
+      result.current.saveUsageScript(provider, script),
+    ).rejects.toThrow("Save failed");
 
     expect(toastErrorMock).toHaveBeenCalledTimes(1);
     expect(toastErrorMock.mock.calls[0]?.[0]).toBe("Save failed");
@@ -911,9 +929,9 @@ describe("useProviderActions", () => {
       wrapper,
     });
 
-    await act(async () => {
-      await result.current.saveUsageScript(provider, script);
-    });
+    await expect(
+      result.current.saveUsageScript(provider, script),
+    ).rejects.toThrow();
 
     expect(toastErrorMock).toHaveBeenCalledTimes(1);
     expect(toastErrorMock.mock.calls[0]?.[0]).toBe("用量查询配置保存失败");

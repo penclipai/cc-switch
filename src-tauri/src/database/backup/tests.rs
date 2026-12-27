@@ -2623,3 +2623,39 @@ fn maintenance_prunes_logs_even_when_backup_destination_is_invalid() -> Result<(
     assert_eq!((logs, rollups), (0, 1));
     Ok(())
 }
+
+#[test]
+#[serial]
+fn backup_database_file_strips_api_key_vars() -> Result<(), AppError> {
+    let _test_home = TestHomeGuard::new();
+    let db = Database::init()?;
+    let cfg = crate::services::api_key_vars::runner::ApiKeyRefreshConfig {
+        enabled: true,
+        script_dir: "/tmp/secret-script".into(),
+        timeout_secs: Some(30),
+        lead_time_secs: Some(300),
+        retry_count: 0,
+    };
+    db.upsert_api_key_var(None, "BACKUP_SECRET_KEY", &cfg)?;
+    db.update_api_key_var_result(
+        "BACKUP_SECRET_KEY",
+        Some("super-secret-live-value"),
+        &crate::services::api_key_vars::runner::ApiKeyRefreshState::default(),
+    )?;
+
+    let backup_path = db
+        .backup_database_file()?
+        .expect("backup database file should be created");
+    let backup_conn = Connection::open(&backup_path).map_err(|e| AppError::Database(e.to_string()))?;
+    let backup_count: i64 = backup_conn
+        .query_row("SELECT COUNT(*) FROM api_key_vars", [], |r| r.get(0))
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    assert_eq!(backup_count, 0, "local DB backup must not persist api_key_vars secrets");
+
+    let live_var = db
+        .get_api_key_var("BACKUP_SECRET_KEY")?
+        .expect("live DB must keep its api_key_vars row");
+    assert_eq!(live_var.value.as_deref(), Some("super-secret-live-value"));
+    crate::services::api_key_vars::resolve::cache_remove("BACKUP_SECRET_KEY");
+    Ok(())
+}
