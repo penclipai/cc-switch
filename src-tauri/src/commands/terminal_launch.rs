@@ -249,6 +249,16 @@ pub async fn open_provider_terminal(
         .get(&providerId)
         .ok_or_else(|| format!("提供商 {providerId} 不存在"))?;
 
+    if !crate::services::api_key_vars::is_official_provider(&app_type, provider) {
+        let _ = crate::services::api_key_vars::refresh_before_switch(
+            &app_handle,
+            &app_type,
+            &providerId,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
     let mut sync_agy_pointer_after_launch = false;
     let mut launch = match app_type {
         AppType::Agy => {

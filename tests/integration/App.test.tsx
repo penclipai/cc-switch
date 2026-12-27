@@ -397,6 +397,7 @@ describe("App integration with MSW", () => {
       expect(screen.getByTestId("usage-provider")).toHaveTextContent(
         "claude-1",
       );
+      expect(usageModalMocks.closedProviderIds).toEqual([]);
 
       releaseOldSave();
       await waitFor(() =>
@@ -408,6 +409,27 @@ describe("App integration with MSW", () => {
     } finally {
       releaseOldSave();
     }
+  });
+
+  it("keeps the usage modal open when saving the script fails", async () => {
+    server.use(
+      http.post("http://tauri.local/update_provider", () =>
+        HttpResponse.text("save failed", { status: 500 }),
+      ),
+    );
+    const { default: App } = await import("@/App");
+    renderApp(App);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-list")).toHaveTextContent("claude-1"),
+    );
+    fireEvent.click(screen.getByText("usage"));
+    expect(await screen.findByTestId("usage-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("save-script"));
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalled());
+    expect(screen.getByTestId("usage-modal")).toBeInTheDocument();
+    expect(usageModalMocks.closedProviderIds).toEqual([]);
   });
 
   it("opens the shared add-provider dialog from Qoder's standard header", async () => {

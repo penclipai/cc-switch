@@ -5342,11 +5342,15 @@
       "unknown": "변수 {{name}}이(가) 정의되지 않았습니다. 설정 → API 키 변수에서 추가하세요",
       "disabled": "변수 {{name}}이(가) 비활성화되어 있어 이 공급자를 활성화할 수 없습니다",
       "noValue": "변수 {{name}}의 값이 아직 없습니다. 먼저 새로 고침하세요",
-      "malformed": "잘못된 참조입니다: 필드 전체가 이중 중괄호로 감싼 MY_KEY 같은 변수 이름이어야 합니다"
+      "malformed": "잘못된 참조입니다: 필드 전체가 이중 중괄호로 감싼 MY_KEY 같은 변수 이름이어야 합니다",
+      "expired": "변수 {{name}}이(가) 만료되었습니다. 사용하기 전에 먼저 새로 고침하세요"
     },
     "inputHint": "API 키 변수를 사용하려면 {{ 를 입력하세요",
     "liveUpdateFailed": "변수 {{name}}은(는) 새로 고쳐졌지만 클라이언트 구성 업데이트에 실패했습니다: {{error}}",
     "autoRefreshFailed": "변수 {{name}} 새로 고침에 실패했지만 사용 중인 키는 여전히 유효합니다: {{error}}",
-    "autoRefreshFailedExpired": "변수 {{name}} 새로 고침에 실패했으며 현재 키가 만료되었습니다: {{error}}"
+    "autoRefreshFailedExpired": "변수 {{name}} 새로 고침에 실패했으며 현재 키가 만료되었습니다: {{error}}",
+    "timeoutInvalid": "5~300 사이의 정수를 입력하세요",
+    "leadTimeInvalid": "0~10080 사이의 정수를 입력하세요",
+    "retryCountInvalid": "0~5 사이의 정수를 입력하세요"
   }
 }

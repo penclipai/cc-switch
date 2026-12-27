@@ -34,6 +34,7 @@ use runner::{
 
 pub const EVENT_REFRESHED: &str = "api-key-var-refreshed";
 pub const EVENT_REFRESH_FAILED: &str = "api-key-var-refresh-failed";
+pub const SWITCH_REFRESH_FAILED_WARNING_PREFIX: &str = "api_key_var_refresh_failed:";
 const SCHEDULER_TICK: Duration = Duration::from_secs(60);
 const MIN_SCHEDULER_WAIT: Duration = Duration::from_millis(1);
 const MAX_CONCURRENT_REFRESHES: usize = 4;
@@ -119,6 +120,11 @@ pub struct RefreshOutcome {
     pub needs_attention: bool,
     /// 失败且当前值已过期（或从未获取成功）
     pub value_expired: bool,
+    /// 当前是否持有可用值（用于区分“从未获取”与“已有旧值过期”）
+    pub has_value: bool,
+    /// 刷新触发原因（startup/scheduled/switch/manual/retry/unauthorized）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
     /// 重写了 live 配置的供应商
     pub updated_providers: Vec<VarReference>,
     /// 重写 live 失败的说明
@@ -353,6 +359,7 @@ pub fn upsert(
 
     if renaming {
         let old = original.unwrap_or_default();
+        evict_var_lock(old);
         log::info!("[ApiKeyVars] 变量 {old} 改名为 {name}，已在同一事务中更新供应商引用");
     }
     wake_scheduler();
@@ -365,7 +372,10 @@ pub fn delete(state: &AppState, name: &str) -> Result<(), AppError> {
     use crate::database::DeleteApiKeyVarOutcome;
 
     match state.db.delete_api_key_var_if_unused(name)? {
-        DeleteApiKeyVarOutcome::Deleted => Ok(()),
+        DeleteApiKeyVarOutcome::Deleted => {
+            evict_var_lock(name);
+            Ok(())
+        }
         DeleteApiKeyVarOutcome::NotFound => Err(var_not_found(name)),
         DeleteApiKeyVarOutcome::InUse(references) => {
             let names = references
@@ -381,6 +391,22 @@ pub fn delete(state: &AppState, name: &str) -> Result<(), AppError> {
             ),
             ))
         }
+    }
+}
+
+pub(crate) fn is_official_provider(
+    app_type: &AppType,
+    provider: &crate::provider::Provider,
+) -> bool {
+    match app_type {
+        AppType::Claude => crate::services::provider::claude_official::is_official(provider),
+        AppType::Codex => crate::services::provider::codex_direct::is_official(provider),
+        AppType::Agy => crate::services::provider::agy_direct::is_official(provider),
+        AppType::Kimi => crate::kimi_config::is_official_provider(&provider.settings_config),
+        AppType::Copilot => crate::services::provider::copilot_direct::is_official(provider),
+        AppType::WorkBuddy => crate::workbuddy_config::is_official_provider(provider),
+        AppType::Codebuddy => crate::codebuddy_config::is_official_provider(provider),
+        _ => provider.has_official_category(),
     }
 }
 
@@ -494,13 +520,22 @@ pub async fn reconcile_cached_values_on_startup(state: &AppState) -> Result<Vec<
 struct RefreshLock {
     mutex: tokio::sync::Mutex<()>,
     completed: AtomicU64,
+    last_outcome: Mutex<Option<RefreshOutcome>>,
+}
+
+fn lock_map() -> &'static Mutex<HashMap<String, Arc<RefreshLock>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<RefreshLock>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default)
 }
 
 fn var_lock(name: &str) -> Arc<RefreshLock> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<RefreshLock>>>> = OnceLock::new();
-    let locks = LOCKS.get_or_init(Default::default);
-    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.entry(name.to_string()).or_default().clone()
+}
+
+fn evict_var_lock(name: &str) {
+    let mut guard = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(name);
 }
 
 /// 执行脚本（异步，不写库）
@@ -558,11 +593,19 @@ where
         if failure.permanent {
             break;
         }
-        let current = match state.db.get_api_key_var(&rec.name) {
-            Ok(Some(current)) => current,
-            Ok(None) => break,
-            Err(error) => {
+        let db = state.db.clone();
+        let name = rec.name.clone();
+        let current = match tauri::async_runtime::spawn_blocking(move || db.get_api_key_var(&name))
+            .await
+        {
+            Ok(Ok(Some(current))) => current,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
                 log::warn!("[ApiKeyVars] {} 重试前读取配置失败: {error}", rec.name);
+                break;
+            }
+            Err(error) => {
+                log::warn!("[ApiKeyVars] {} 重试前读取任务失败: {error}", rec.name);
                 break;
             }
         };
@@ -673,7 +716,7 @@ pub fn commit_result(
         .db
         .get_api_key_var(name)?
         .ok_or_else(|| var_not_found(name))?;
-    commit_result_for_snapshot(state, rec, result)
+    commit_result_for_snapshot(state, rec, result, None)
 }
 
 /// Commits the result for the exact record that launched the script. The DAO
@@ -683,6 +726,7 @@ fn commit_result_for_snapshot(
     state: &AppState,
     rec: ApiKeyVarRecord,
     result: Result<ScriptRun, RunFailure>,
+    reason: Option<RefreshReason>,
 ) -> Result<RefreshOutcome, AppError> {
     let name = &rec.name;
     let mut st = rec.state.clone();
@@ -690,6 +734,7 @@ fn commit_result_for_snapshot(
     st.last_attempt_at = Some(now);
     let mut outcome = RefreshOutcome {
         name: name.to_string(),
+        reason: reason.map(|r| r.as_str().to_string()).unwrap_or_default(),
         ..Default::default()
     };
     let new_value = match result {
@@ -738,6 +783,7 @@ fn commit_result_for_snapshot(
             None
         }
     };
+    outcome.has_value = new_value.is_some() || rec.value.is_some();
     if !state
         .db
         .update_api_key_var_result_if_current(&rec, new_value.as_deref(), &st)?
@@ -776,23 +822,31 @@ async fn refresh_var_for<R: tauri::Runtime>(
 
     let state = app
         .try_state::<AppState>()
-        .ok_or_else(|| AppError::Message("应用状态不可用".to_string()))?;
-    let rec = state
-        .db
-        .get_api_key_var(name)?
-        .ok_or_else(|| var_not_found(name))?;
+        .ok_or_else(|| AppError::Message("应用状态不可用".to_string()))?
+        .inner()
+        .clone();
     if completed != lock.completed.load(Ordering::Acquire) {
-        let handle = app.clone();
+        let cached = lock
+            .last_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(prev) = cached {
+            if !prev.success || prev.live_errors.is_empty() {
+                return Ok(prev);
+            }
+        }
         let name = name.to_string();
-        return tauri::async_runtime::spawn_blocking(move || {
-            let state = handle
-                .try_state::<AppState>()
-                .ok_or_else(|| AppError::Message("应用状态不可用".to_string()))?;
-            merged_refresh_outcome(state.inner(), &name)
-        })
-        .await
-        .map_err(|e| AppError::Message(format!("刷新任务执行失败: {e}")))?;
+        return tauri::async_runtime::spawn_blocking(move || merged_refresh_outcome(&state, &name))
+            .await
+            .map_err(|e| AppError::Message(format!("刷新任务执行失败: {e}")))?;
     }
+    let db = state.db.clone();
+    let name_for_lookup = name.to_string();
+    let rec = tauri::async_runtime::spawn_blocking(move || db.get_api_key_var(&name_for_lookup))
+        .await
+        .map_err(|e| AppError::Message(format!("读取 API Key 变量失败: {e}")))??
+        .ok_or_else(|| var_not_found(name))?;
     if !rec.config.enabled && reason != RefreshReason::Manual {
         return Err(AppError::localized(
             "api_key_vars.disabled",
@@ -802,10 +856,11 @@ async fn refresh_var_for<R: tauri::Runtime>(
     }
 
     let _active = resolve::begin_refresh(name, false);
-    let outcome = run_refresh(state.inner(), rec, reason, |outcome, was_failing| {
+    let outcome = run_refresh(&state, rec, reason, |outcome, was_failing| {
         notify_refresh_for(app, outcome, was_failing)
     })
     .await?;
+    *lock.last_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.clone());
     lock.completed.fetch_add(1, Ordering::Release);
     Ok(outcome)
 }
@@ -820,7 +875,7 @@ async fn run_refresh(
     let result = execute_scheduled_with_retries(state, &rec, reason).await;
     let state = state.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        commit_result_for_snapshot(&state, rec, result)
+        commit_result_for_snapshot(&state, rec, result, Some(reason))
     })
     .await
     .map_err(|e| AppError::Message(format!("刷新任务执行失败: {e}")))??;
@@ -873,26 +928,34 @@ pub async fn refresh_before_switch<R: tauri::Runtime>(
     let app_for_lookup = app_type.clone();
     let id_for_lookup = id.to_string();
     let state_for_lookup = state.clone();
-    let to_refresh = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, AppError> {
-        let provider = state_for_lookup
-            .db
-            .get_provider_by_id(&id_for_lookup, &app_for_lookup)?
-            .ok_or_else(|| AppError::InvalidInput(format!("供应商 {id_for_lookup} 不存在")))?;
-        let names = resolve::referenced_vars(&app_for_lookup, &provider.settings_config);
-        let now = now_ms();
-        let mut to_refresh = Vec::new();
-        for name in names {
-            let Some(rec) = state_for_lookup.db.get_api_key_var(&name)? else {
-                continue;
-            };
-            if should_refresh_on_switch(&rec.config, &rec.state, now) {
-                to_refresh.push(name);
+    let (is_official, to_refresh) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(bool, Vec<String>), AppError> {
+            let provider = state_for_lookup
+                .db
+                .get_provider_by_id(&id_for_lookup, &app_for_lookup)?
+                .ok_or_else(|| AppError::InvalidInput(format!("供应商 {id_for_lookup} 不存在")))?;
+            if is_official_provider(&app_for_lookup, &provider) {
+                return Ok((true, Vec::new()));
             }
-        }
-        Ok(to_refresh)
-    })
+            let names = resolve::referenced_vars(&app_for_lookup, &provider.settings_config);
+            let now = now_ms();
+            let mut to_refresh = Vec::new();
+            for name in names {
+                let Some(rec) = state_for_lookup.db.get_api_key_var(&name)? else {
+                    continue;
+                };
+                if should_refresh_on_switch(&rec.config, &rec.state, now) {
+                    to_refresh.push(name);
+                }
+            }
+            Ok((false, to_refresh))
+        },
+    )
     .await
     .map_err(|e| AppError::Message(format!("检查 API Key 变量失败: {e}")))??;
+    if is_official {
+        return Ok(None);
+    }
     let mut warnings = Vec::new();
     for name in to_refresh {
         match refresh_var_for(app, &name, RefreshReason::Switch).await {
@@ -915,7 +978,8 @@ pub async fn refresh_before_switch<R: tauri::Runtime>(
     })
     .await
     .map_err(|e| AppError::Message(format!("校验 API Key 变量失败: {e}")))??;
-    Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+    Ok((!warnings.is_empty())
+        .then(|| format!("{SWITCH_REFRESH_FAILED_WARNING_PREFIX} {}", warnings.join("; "))))
 }
 
 /// 测试脚本（不保存）
@@ -1005,7 +1069,13 @@ async fn refresh_due_var(
 ) -> Result<(), AppError> {
     let lock = var_lock(name);
     let _guard = lock.mutex.lock().await;
-    let Some(rec) = state.db.get_api_key_var(name)? else {
+    let db = state.db.clone();
+    let name_for_lookup = name.to_string();
+    let Some(rec) =
+        tauri::async_runtime::spawn_blocking(move || db.get_api_key_var(&name_for_lookup))
+            .await
+            .map_err(|e| AppError::Message(format!("读取 API Key 变量失败: {e}")))??
+    else {
         return Ok(());
     };
     if !rec.config.enabled || rec.state.needs_attention {
@@ -1017,7 +1087,8 @@ async fn refresh_due_var(
     }
     let active = resolve::begin_refresh(name, rejected_only);
     if !rejected_only || active.is_some() {
-        run_refresh(state, rec, reason, notify).await?;
+        let outcome = run_refresh(state, rec, reason, notify).await?;
+        *lock.last_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         lock.completed.fetch_add(1, Ordering::Release);
     }
     Ok(())
@@ -1108,7 +1179,19 @@ pub fn start_worker(app: tauri::AppHandle) {
             if let Some(state) = app.try_state::<AppState>() {
                 let db = state.db.clone();
                 let scan_now = now_ms();
-                let due = due_vars(&db, scan_now);
+                let running_snapshot: HashMap<tokio::task::Id, String> = in_flight.clone();
+                let task_count = tasks.len();
+                let (due, computed_wait) = tauri::async_runtime::spawn_blocking(move || {
+                    let due = due_vars(&db, scan_now);
+                    let wait =
+                        scheduler_wait_duration(&db, scan_now, &running_snapshot, task_count);
+                    (due, wait)
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("[ApiKeyVars] 调度扫描失败: {error}");
+                    (Vec::new(), SCHEDULER_TICK)
+                });
                 if first {
                     startup_pending.extend(due.iter().map(|(name, _)| name.clone()));
                 }
@@ -1132,7 +1215,11 @@ pub fn start_worker(app: tauri::AppHandle) {
                         }
                     },
                 );
-                wait = scheduler_wait_duration(&db, scan_now, &in_flight, tasks.len());
+                wait = if tasks.len() >= MAX_CONCURRENT_REFRESHES {
+                    SCHEDULER_TICK
+                } else {
+                    computed_wait
+                };
             }
             first = false;
             tokio::select! {
@@ -1725,7 +1812,7 @@ mod tests {
             .db
             .upsert_api_key_var(Some(OLD_NAME), OLD_NAME, &cfg(false, "/new"))?;
         assert!(matches!(
-            commit_result_for_snapshot(&state, before_edit, success("old-success")),
+            commit_result_for_snapshot(&state, before_edit, success("old-success"), None),
             Err(AppError::Conflict(_))
         ));
         let disabled = state.db.get_api_key_var(OLD_NAME)?.unwrap();
@@ -1738,7 +1825,7 @@ mod tests {
             .db
             .upsert_api_key_var(Some(OLD_NAME), RENAMED_NAME, &cfg(false, "/new"))?;
         assert!(matches!(
-            commit_result_for_snapshot(&state, before_rename, failure()),
+            commit_result_for_snapshot(&state, before_rename, failure(), None),
             Err(AppError::Conflict(_))
         ));
         let renamed = state.db.get_api_key_var(RENAMED_NAME)?.unwrap();
@@ -1756,7 +1843,7 @@ mod tests {
             &ApiKeyRefreshState::default(),
         )?;
         assert!(matches!(
-            commit_result_for_snapshot(&state, before_delete, failure()),
+            commit_result_for_snapshot(&state, before_delete, failure(), None),
             Err(AppError::Conflict(_))
         ));
         let replacement = state.db.get_api_key_var(RENAMED_NAME)?.unwrap();
@@ -1837,7 +1924,7 @@ process.stdout.write(JSON.stringify({ apiKey: "old-script-key" }));"#,
             .expect("Node script must succeed before its stale result is rejected");
         assert_eq!(result.output.api_key, "old-script-key");
         assert!(matches!(
-            commit_result_for_snapshot(&state, expected, Ok(result)),
+            commit_result_for_snapshot(&state, expected, Ok(result), None),
             Err(AppError::Conflict(_))
         ));
         let current = state.db.get_api_key_var("RUNNING_SCRIPT_STALE")?.unwrap();
@@ -1913,6 +2000,7 @@ process.stdout.write(JSON.stringify({ apiKey: "old-script-key" }));"#,
                     },
                     resolved_file: "first.mjs".into(),
                 }),
+                Some(RefreshReason::Manual),
             )?;
             assert!(first.success);
             assert!(first.updated_providers.is_empty());
@@ -1934,5 +2022,190 @@ process.stdout.write(JSON.stringify({ apiKey: "old-script-key" }));"#,
             resolve::cache_remove("MERGED_REFRESH_KEY");
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refresh_before_switch_skips_official_and_prefixes_warning() -> Result<(), AppError> {
+        let dir = tempdir().map_err(|error| AppError::Message(error.to_string()))?;
+        let script_dir = dir.path().join("failing-script");
+        std::fs::create_dir_all(&script_dir).map_err(|error| AppError::Io {
+            path: script_dir.display().to_string(),
+            source: error,
+        })?;
+        std::fs::write(script_dir.join("index.mjs"), "process.exit(1);\n").map_err(|error| {
+            AppError::Io {
+                path: script_dir.join("index.mjs").display().to_string(),
+                source: error,
+            }
+        })?;
+
+        let db = Arc::new(Database::memory()?);
+        let state = AppState::new(db);
+        let var = "SWITCH_WARN_KEY";
+        let cfg = ApiKeyRefreshConfig {
+            enabled: true,
+            script_dir: script_dir.to_string_lossy().into_owned(),
+            timeout_secs: Some(5),
+            lead_time_secs: Some(600),
+            retry_count: 0,
+        };
+        state.db.upsert_api_key_var(None, var, &cfg)?;
+        let now = now_ms();
+        let expiring = now + 120_000;
+        state.db.update_api_key_var_result(
+            var,
+            Some("still-valid-key"),
+            &ApiKeyRefreshState {
+                expires_at: Some(expiring),
+                last_success_at: Some(now - 900_000),
+                ..Default::default()
+            },
+        )?;
+
+        let mut official = crate::provider::Provider::with_id(
+            "official-kimi".into(),
+            "Official Kimi".into(),
+            json!({
+                "provider": {
+                    "type": "kimi",
+                    "base_url": "https://api.kimi.com/coding/v1",
+                    "api_key": "{{UNDEFINED_OFFICIAL_REF}}",
+                    "oauth": {"storage": "file", "key": "oauth/kimi-code"}
+                },
+                "models": {}
+            }),
+            None,
+        );
+        official.category = Some("official".into());
+        state.db.save_provider_from_user(&AppType::Kimi, &official)?;
+
+        let expiring_provider = crate::provider::Provider::with_id(
+            "warn-claude".into(),
+            "Warn Claude".into(),
+            json!({"env": {"ANTHROPIC_AUTH_TOKEN": format!("{{{{{var}}}}}")}}),
+            None,
+        );
+        state
+            .db
+            .save_provider_from_user(&AppType::Claude, &expiring_provider)?;
+
+        let app = tauri::test::mock_builder()
+            .manage(state.clone())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .map_err(|error| AppError::Message(error.to_string()))?;
+
+        assert_eq!(
+            refresh_before_switch(app.handle(), &AppType::Kimi, "official-kimi").await?,
+            None
+        );
+
+        let warning = refresh_before_switch(app.handle(), &AppType::Claude, "warn-claude")
+            .await?
+            .expect("expected warning when expiring key fails to refresh");
+        assert!(
+            warning.starts_with(SWITCH_REFRESH_FAILED_WARNING_PREFIX),
+            "unexpected warning format: {warning}"
+        );
+
+        let expired_var = "SWITCH_EXPIRED_KEY";
+        state.db.upsert_api_key_var(None, expired_var, &cfg)?;
+        state.db.update_api_key_var_result(
+            expired_var,
+            Some("expired-key"),
+            &ApiKeyRefreshState {
+                expires_at: Some(now_ms() - 10_000),
+                last_success_at: Some(now_ms() - 60_000),
+                ..Default::default()
+            },
+        )?;
+        let expired_provider = crate::provider::Provider::with_id(
+            "expired-claude".into(),
+            "Expired Claude".into(),
+            json!({"env": {"ANTHROPIC_AUTH_TOKEN": format!("{{{{{expired_var}}}}}")}}),
+            None,
+        );
+        state
+            .db
+            .save_provider_from_user(&AppType::Claude, &expired_provider)?;
+        assert!(
+            refresh_before_switch(app.handle(), &AppType::Claude, "expired-claude")
+                .await
+                .is_err()
+        );
+
+        resolve::cache_remove(var);
+        resolve::cache_remove(expired_var);
+        evict_var_lock(var);
+        evict_var_lock(expired_var);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refresh_lock_shares_exact_outcome_and_evicts_on_delete_and_rename(
+    ) -> Result<(), AppError> {
+        let dir = tempdir().map_err(|error| AppError::Message(error.to_string()))?;
+        let script_dir = dir.path().join("slow-fail");
+        std::fs::create_dir_all(&script_dir).map_err(|error| AppError::Io {
+            path: script_dir.display().to_string(),
+            source: error,
+        })?;
+        std::fs::write(script_dir.join("index.mjs"), "process.exit(2);\n").map_err(|error| {
+            AppError::Io {
+                path: script_dir.join("index.mjs").display().to_string(),
+                source: error,
+            }
+        })?;
+        let db = Arc::new(Database::memory()?);
+        let state = AppState::new(db);
+        let cfg = ApiKeyRefreshConfig {
+            enabled: true,
+            script_dir: script_dir.to_string_lossy().into_owned(),
+            timeout_secs: Some(5),
+            lead_time_secs: None,
+            retry_count: 0,
+        };
+        const NAME: &str = "LOCK_OUTCOME_KEY";
+        const RENAMED: &str = "LOCK_OUTCOME_RENAMED";
+        state.db.upsert_api_key_var(None, NAME, &cfg)?;
+
+        let app = tauri::test::mock_builder()
+            .manage(state.clone())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .map_err(|error| AppError::Message(error.to_string()))?;
+
+        let (r1, r2) = tokio::join!(
+            refresh_var_for(app.handle(), NAME, RefreshReason::Manual),
+            refresh_var_for(app.handle(), NAME, RefreshReason::Manual),
+        );
+        let o1 = r1?;
+        let o2 = r2?;
+        assert!(!o1.success && !o2.success);
+        assert_eq!(o1.reason, "manual");
+        assert_eq!(o2.reason, "manual");
+        assert!(!o1.has_value && !o2.has_value);
+        assert!(o1.needs_attention && o2.needs_attention);
+        assert_eq!(o1.error, o2.error);
+
+        upsert(
+            &state,
+            &ApiKeyVarInput {
+                name: RENAMED.into(),
+                script_dir: cfg.script_dir.clone(),
+                enabled: false,
+                timeout_secs: cfg.timeout_secs,
+                lead_time_secs: None,
+                retry_count: 0,
+            },
+            Some(NAME),
+        )?;
+        assert!(!lock_map().lock().unwrap().contains_key(NAME));
+        var_lock(RENAMED);
+        delete(&state, RENAMED)?;
+        assert!(!lock_map().lock().unwrap().contains_key(RENAMED));
+        resolve::cache_remove(NAME);
+        resolve::cache_remove(RENAMED);
+        Ok(())
     }
 }

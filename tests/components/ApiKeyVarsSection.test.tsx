@@ -325,4 +325,179 @@ describe("API Key variable template UI and IPC", () => {
     );
     expect(screen.getByLabelText("apiKeyVars.retryCount")).toHaveValue(0);
   });
+
+  it("disables both save and test when numeric fields are out of range", async () => {
+    server.use(
+      http.post("http://tauri.local/resolve_api_key_var_script", () =>
+        HttpResponse.json({
+          dir: "C:/scripts/refresh",
+          path: "C:/scripts/refresh/index.mjs",
+          file: "index.mjs",
+          ignoredIndexJs: false,
+        }),
+      ),
+    );
+    const { user } = renderSection();
+    await user.click(screen.getByRole("button", { name: "apiKeyVars.add" }));
+    await user.type(screen.getByPlaceholderText("MY_KEY"), "RANGE_KEY");
+    await user.type(
+      screen.getByPlaceholderText("apiKeyVars.scriptDirPlaceholder"),
+      "C:/scripts/refresh",
+    );
+    const saveBtn = screen.getByRole("button", { name: "common.save" });
+    const testBtn = screen.getByRole("button", { name: "apiKeyVars.test" });
+    await waitFor(() => expect(testBtn).toBeEnabled());
+
+    const timeout = screen.getByLabelText("apiKeyVars.timeout");
+    await user.type(timeout, "3");
+    expect(saveBtn).toBeDisabled();
+    expect(testBtn).toBeDisabled();
+    expect(screen.getByText("apiKeyVars.timeoutInvalid")).toBeInTheDocument();
+    await user.clear(timeout);
+
+    const lead = screen.getByLabelText("apiKeyVars.leadTime");
+    await user.type(lead, "-1");
+    expect(saveBtn).toBeDisabled();
+    expect(testBtn).toBeDisabled();
+    expect(screen.getByText("apiKeyVars.leadTimeInvalid")).toBeInTheDocument();
+    await user.clear(lead);
+
+    const retries = screen.getByLabelText("apiKeyVars.retryCount");
+    await user.clear(retries);
+    await user.type(retries, "256");
+    expect(saveBtn).toBeDisabled();
+    expect(testBtn).toBeDisabled();
+    expect(
+      screen.getByText("apiKeyVars.retryCountInvalid"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows refreshFailed directly when a manual refresh returns failure", async () => {
+    server.use(
+      http.post("http://tauri.local/list_api_key_vars", () =>
+        HttpResponse.json([
+          {
+            name: "MANUAL_FAIL",
+            enabled: true,
+            scriptDir: "C:/scripts/fail",
+            hasValue: false,
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+        ]),
+      ),
+      http.post("http://tauri.local/refresh_api_key_var", () =>
+        HttpResponse.json({
+          success: false,
+          name: "MANUAL_FAIL",
+          error: "boom",
+          reason: "manual",
+          hasValue: false,
+          needsAttention: false,
+          valueExpired: true,
+          updatedProviders: [],
+          liveErrors: [],
+        }),
+      ),
+    );
+    const { user } = renderSection();
+    await user.click(
+      await screen.findByRole("button", { name: "apiKeyVars.refreshNow" }),
+    );
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "apiKeyVars.refreshFailed: boom",
+      ),
+    );
+  });
+
+  it("reverts nodePath when saving fails and tracks concurrent refreshes independently", async () => {
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const gateB = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    server.use(
+      http.post("http://tauri.local/list_api_key_vars", () =>
+        HttpResponse.json([
+          {
+            name: "VAR_A",
+            enabled: true,
+            scriptDir: "C:/scripts/a",
+            hasValue: true,
+            maskedValue: "sk-a…1111",
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+          {
+            name: "VAR_B",
+            enabled: true,
+            scriptDir: "C:/scripts/b",
+            hasValue: true,
+            maskedValue: "sk-b…2222",
+            state: { consecutiveFailures: 0, needsAttention: false },
+            references: [],
+          },
+        ]),
+      ),
+      http.post(
+        "http://tauri.local/refresh_api_key_var",
+        async ({ request }) => {
+          const { name } = (await request.json()) as { name: string };
+          await (name === "VAR_A" ? gateA : gateB);
+          return HttpResponse.json({
+            success: true,
+            name,
+            maskedValue: "sk-ok…9999",
+            hasValue: true,
+            reason: "manual",
+            needsAttention: false,
+            valueExpired: false,
+            updatedProviders: [],
+            liveErrors: [],
+          });
+        },
+      ),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onAutoSave = vi.fn().mockResolvedValue(false);
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <ApiKeyVarsSection
+          settings={
+            { apiKeyRefreshNodePath: "/good/node" } as SettingsFormState
+          }
+          onAutoSave={onAutoSave}
+        />
+      </QueryClientProvider>,
+    );
+
+    const nodeInput = screen.getByPlaceholderText(
+      "apiKeyVars.nodePathPlaceholder",
+    );
+    await user.clear(nodeInput);
+    await user.type(nodeInput, "/bad/node");
+    await user.tab();
+    await waitFor(() => expect(nodeInput).toHaveValue("/good/node"));
+
+    const refreshButtons = await screen.findAllByRole("button", {
+      name: "apiKeyVars.refreshNow",
+    });
+    fireEvent.click(refreshButtons[0]);
+    fireEvent.click(refreshButtons[1]);
+    expect(refreshButtons[0]).toBeDisabled();
+    expect(refreshButtons[1]).toBeDisabled();
+    releaseA();
+    await waitFor(() => expect(refreshButtons[0]).toBeEnabled());
+    expect(refreshButtons[1]).toBeDisabled();
+    releaseB();
+    await waitFor(() => expect(refreshButtons[1]).toBeEnabled());
+  });
 });

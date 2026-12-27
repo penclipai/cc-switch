@@ -696,6 +696,7 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         Self::complete_backup(&backup, "创建数据库安全备份")?;
         drop(backup);
+        Self::clear_local_secret_tables(&dest_conn)?;
         Self::validate_sqlite_integrity(&dest_conn)?;
         dest_conn
             .close()

@@ -5342,11 +5342,15 @@
       "unknown": "Variable {{name}} is not defined; add it in Settings → API Key Variables",
       "disabled": "Variable {{name}} is disabled; this provider cannot be activated",
       "noValue": "Variable {{name}} has no value yet; refresh it first",
-      "malformed": "Invalid reference: the whole field must be a variable name such as MY_KEY wrapped in double curly braces"
+      "malformed": "Invalid reference: the whole field must be a variable name such as MY_KEY wrapped in double curly braces",
+      "expired": "Variable {{name}} has expired; refresh it successfully before using this provider"
     },
     "inputHint": "Type {{ to use an API key variable",
     "liveUpdateFailed": "Variable {{name}} refreshed, but updating the client configuration failed: {{error}}",
     "autoRefreshFailed": "Variable {{name}} failed to refresh; the key in use is still valid: {{error}}",
-    "autoRefreshFailedExpired": "Variable {{name}} failed to refresh and the current key has expired: {{error}}"
+    "autoRefreshFailedExpired": "Variable {{name}} failed to refresh and the current key has expired: {{error}}",
+    "timeoutInvalid": "Enter an integer between 5 and 300",
+    "leadTimeInvalid": "Enter an integer between 0 and 10080",
+    "retryCountInvalid": "Enter an integer between 0 and 5"
   }
 }

@@ -5342,11 +5342,15 @@
       "unknown": "變數 {{name}} 未定義，請先在「設定 → API Key 變數」中新增",
       "disabled": "變數 {{name}} 已停用，無法切換到此供應商",
       "noValue": "變數 {{name}} 尚無可用值，請先重新整理",
-      "malformed": "引用格式不正確：整個欄位必須是以兩層大括號包住的變數名，例如 MY_KEY"
+      "malformed": "引用格式不正確：整個欄位必須是以兩層大括號包住的變數名，例如 MY_KEY",
+      "expired": "變數 {{name}} 已過期，請先成功重新整理後再使用"
     },
     "inputHint": "輸入 {{ 可引用 API Key 變數",
     "liveUpdateFailed": "變數 {{name}} 已重新整理，但更新用戶端設定失敗：{{error}}",
     "autoRefreshFailed": "變數 {{name}} 自動重新整理失敗，正在使用的 Key 仍然有效：{{error}}",
-    "autoRefreshFailedExpired": "變數 {{name}} 自動重新整理失敗，目前的 Key 已過期：{{error}}"
+    "autoRefreshFailedExpired": "變數 {{name}} 自動重新整理失敗，目前的 Key 已過期：{{error}}",
+    "timeoutInvalid": "請輸入 5–300 之間的整數",
+    "leadTimeInvalid": "請輸入 0–10080 之間的整數",
+    "retryCountInvalid": "請輸入 0–5 之間的整數"
   }
 }

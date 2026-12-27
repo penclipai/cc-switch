@@ -23,6 +23,7 @@ import { invalidateHermesProviderCaches } from "@/hooks/useHermes";
 import { invalidateZcodeProviderCaches } from "@/hooks/useZcode";
 import { proxyKeys } from "@/lib/query/proxy";
 import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
+import { API_KEY_VARS_QUERY_KEY } from "@/lib/api/apiKeyVars";
 import { usageKeys } from "@/lib/query/usage";
 import { sessionKeys } from "@/lib/query/sessions";
 import { invalidatePiProviderCaches } from "@/lib/query/pi";
@@ -144,6 +145,7 @@ export const useAddProviderMutation = (appId: AppId) => {
     },
     onSuccess: async (result) => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
 
       if (appId === "opencode") {
         await queryClient.invalidateQueries({
@@ -288,6 +290,7 @@ export const useUpdateProviderMutation = (appId: AppId) => {
     onSuccess: async (result, variables) => {
       const { provider, clientConfigChanged } = result;
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
       await queryClient.invalidateQueries({
         queryKey: usageKeys.script(provider.id, appId),
       });
@@ -385,6 +388,7 @@ export const useDeleteProviderMutation = (appId: AppId) => {
     },
     onSuccess: async (clientConfigChanged) => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
 
       if (appId === "opencode") {
         await queryClient.invalidateQueries({
@@ -485,6 +489,7 @@ export const useSwitchProviderMutation = (appId: AppId) => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
       if (appId === "claude") {
         // 切到绑了账号的官方卡时，后端可能把原来的默认登录收成了新账号：授权中心和套餐缓存要重读
         await invalidateClaudeOfficialLoginCaches(queryClient);

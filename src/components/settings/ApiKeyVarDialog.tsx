@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FolderOpen, Loader2, Play } from "lucide-react";
 import {
@@ -34,11 +34,24 @@ interface ApiKeyVarDialogProps {
   onOpenGuide: () => void;
 }
 
-const parseOptionalInt = (value: string): number | undefined => {
+const parseStrictIntInRange = (
+  value: string,
+  min: number,
+  max: number,
+  required: boolean,
+): { parsed: number | undefined; valid: boolean } => {
   const trimmed = value.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed) {
+    return { parsed: required ? undefined : undefined, valid: !required };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { parsed: undefined, valid: false };
+  }
   const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    return { parsed: undefined, valid: false };
+  }
+  return { parsed: n, valid: true };
 };
 
 export function ApiKeyVarDialog({
@@ -66,8 +79,12 @@ export function ApiKeyVarDialog({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const testRunIdRef = useRef(0);
 
   useEffect(() => {
+    testRunIdRef.current += 1;
+    setTesting(false);
+    setConfirmOpen(false);
     if (!open) return;
     setName(variable?.name ?? "");
     setScriptDir(variable?.scriptDir ?? "");
@@ -81,6 +98,8 @@ export function ApiKeyVarDialog({
         : "",
     );
     setRetryCount(String(variable?.retryCount ?? 0));
+    setResolved(null);
+    setResolveError(null);
     setTestResult(null);
     setTestError(null);
     setSaveError(null);
@@ -90,9 +109,9 @@ export function ApiKeyVarDialog({
   useEffect(() => {
     if (!open) return;
     const dir = scriptDir.trim();
+    setResolved(null);
+    setResolveError(null);
     if (!dir) {
-      setResolved(null);
-      setResolveError(null);
       return;
     }
     let cancelled = false;
@@ -127,27 +146,40 @@ export function ApiKeyVarDialog({
 
   const renaming = Boolean(variable && trimmedName !== variable.name);
   const refCount = variable?.references.length ?? 0;
-  const retries = Number(retryCount);
 
-  const buildInput = (): ApiKeyVarInput => {
-    const lead = parseOptionalInt(leadMinutes);
-    return {
-      name: trimmedName,
-      scriptDir: scriptDir.trim(),
-      enabled,
-      timeoutSecs: parseOptionalInt(timeout),
-      leadTimeSecs: lead !== undefined ? lead * 60 : undefined,
-      retryCount: retries,
-    };
-  };
+  const timeoutCheck = parseStrictIntInRange(timeout, 5, 300, false);
+  const leadCheck = parseStrictIntInRange(leadMinutes, 0, 10080, false);
+  const retryCheck = parseStrictIntInRange(retryCount, 0, 5, true);
+
+  const timeoutError = timeoutCheck.valid
+    ? null
+    : t("apiKeyVars.timeoutInvalid");
+  const leadTimeError = leadCheck.valid
+    ? null
+    : t("apiKeyVars.leadTimeInvalid");
+  const retryCountError = retryCheck.valid
+    ? null
+    : t("apiKeyVars.retryCountInvalid");
+  const numericValid = !timeoutError && !leadTimeError && !retryCountError;
+
+  const buildInput = (): ApiKeyVarInput => ({
+    name: trimmedName,
+    scriptDir: scriptDir.trim(),
+    enabled,
+    timeoutSecs: timeoutCheck.parsed,
+    leadTimeSecs:
+      leadCheck.parsed !== undefined ? leadCheck.parsed * 60 : undefined,
+    retryCount: retryCheck.parsed ?? 0,
+  });
 
   const canSave =
     Boolean(trimmedName) &&
     !nameError &&
-    Number.isInteger(retries) &&
-    retries >= 0 &&
-    retries <= 5 &&
+    numericValid &&
     (!enabled || (Boolean(scriptDir.trim()) && !resolveError));
+
+  const canTest =
+    Boolean(scriptDir.trim()) && !resolveError && numericValid && !testing;
 
   const handleBrowse = async () => {
     try {
@@ -161,15 +193,25 @@ export function ApiKeyVarDialog({
   };
 
   const handleTest = async () => {
+    if (!canTest) return;
+    const runId = testRunIdRef.current + 1;
+    testRunIdRef.current = runId;
     setTesting(true);
     setTestResult(null);
     setTestError(null);
     try {
-      setTestResult(await apiKeyVarsApi.test(buildInput()));
+      const result = await apiKeyVarsApi.test(buildInput());
+      if (testRunIdRef.current === runId) {
+        setTestResult(result);
+      }
     } catch (e) {
-      setTestError(extractErrorMessage(e));
+      if (testRunIdRef.current === runId) {
+        setTestError(extractErrorMessage(e));
+      }
     } finally {
-      setTesting(false);
+      if (testRunIdRef.current === runId) {
+        setTesting(false);
+      }
     }
   };
 
@@ -200,7 +242,12 @@ export function ApiKeyVarDialog({
 
   return (
     <>
-      <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <Dialog
+        open={open}
+        onOpenChange={(o) => {
+          if (!o && !saving) onClose();
+        }}
+      >
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>
@@ -294,26 +341,44 @@ export function ApiKeyVarDialog({
 
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-caption font-medium text-fg-1">
+                <label
+                  htmlFor="api-key-var-timeout"
+                  className="block text-caption font-medium text-fg-1"
+                >
                   {t("apiKeyVars.timeout")}
                 </label>
                 <Input
+                  id="api-key-var-timeout"
                   inputMode="numeric"
                   value={timeout}
                   onChange={(e) => setTimeoutValue(e.target.value)}
                   placeholder="30"
                 />
+                {timeoutError && (
+                  <p className="text-caption text-danger-text">
+                    {timeoutError}
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
-                <label className="block text-caption font-medium text-fg-1">
+                <label
+                  htmlFor="api-key-var-lead-time"
+                  className="block text-caption font-medium text-fg-1"
+                >
                   {t("apiKeyVars.leadTime")}
                 </label>
                 <Input
+                  id="api-key-var-lead-time"
                   inputMode="numeric"
                   value={leadMinutes}
                   onChange={(e) => setLeadMinutes(e.target.value)}
                   placeholder="5"
                 />
+                {leadTimeError && (
+                  <p className="text-caption text-danger-text">
+                    {leadTimeError}
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <label
@@ -333,9 +398,15 @@ export function ApiKeyVarDialog({
                   onChange={(e) => setRetryCount(e.target.value)}
                   placeholder="0"
                 />
-                <p className="text-caption text-fg-2">
-                  {t("apiKeyVars.retryCountHint")}
-                </p>
+                {retryCountError ? (
+                  <p className="text-caption text-danger-text">
+                    {retryCountError}
+                  </p>
+                ) : (
+                  <p className="text-caption text-fg-2">
+                    {t("apiKeyVars.retryCountHint")}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -344,7 +415,7 @@ export function ApiKeyVarDialog({
                 type="button"
                 variant="neutral"
                 size="compact"
-                disabled={!scriptDir.trim() || Boolean(resolveError) || testing}
+                disabled={!canTest}
                 onClick={() => void handleTest()}
               >
                 {testing ? (
@@ -377,7 +448,12 @@ export function ApiKeyVarDialog({
             )}
           </div>
           <DialogFooter>
-            <Button variant="neutral" size="regular" onClick={onClose}>
+            <Button
+              variant="neutral"
+              size="regular"
+              disabled={saving}
+              onClick={onClose}
+            >
               {t("common.cancel")}
             </Button>
             <Button

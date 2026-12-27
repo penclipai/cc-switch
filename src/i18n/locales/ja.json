@@ -5342,11 +5342,15 @@
       "unknown": "変数 {{name}} は定義されていません。「設定 → API キー変数」で追加してください",
       "disabled": "変数 {{name}} は無効のため、このプロバイダーに切り替えられません",
       "noValue": "変数 {{name}} にはまだ値がありません。先に更新してください",
-      "malformed": "参照の形式が正しくありません。フィールド全体を MY_KEY のような変数名を二重の波かっこで囲んだものにしてください"
+      "malformed": "参照の形式が正しくありません。フィールド全体を MY_KEY のような変数名を二重の波かっこで囲んだものにしてください",
+      "expired": "変数 {{name}} は期限切れです。使用する前に更新を成功させてください"
     },
     "inputHint": "{{ と入力すると API キー変数を参照できます",
     "liveUpdateFailed": "変数 {{name}} は更新されましたが、クライアント設定の更新に失敗しました：{{error}}",
     "autoRefreshFailed": "変数 {{name}} の自動更新に失敗しました。使用中のキーはまだ有効です：{{error}}",
-    "autoRefreshFailedExpired": "変数 {{name}} の自動更新に失敗し、現在のキーは期限切れです：{{error}}"
+    "autoRefreshFailedExpired": "変数 {{name}} の自動更新に失敗し、現在のキーは期限切れです：{{error}}",
+    "timeoutInvalid": "5〜300 の整数を入力してください",
+    "leadTimeInvalid": "0〜10080 の整数を入力してください",
+    "retryCountInvalid": "0〜5 の整数を入力してください"
   }
 }

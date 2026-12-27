@@ -5342,11 +5342,15 @@
       "unknown": "Variable {{name}} ist nicht definiert; unter Einstellungen → API-Schlüssel-Variablen hinzufügen",
       "disabled": "Variable {{name}} ist deaktiviert; dieser Anbieter kann nicht aktiviert werden",
       "noValue": "Variable {{name}} hat noch keinen Wert; zuerst aktualisieren",
-      "malformed": "Ungültiger Verweis: Das gesamte Feld muss ein Variablenname wie MY_KEY in doppelten geschweiften Klammern sein"
+      "malformed": "Ungültiger Verweis: Das gesamte Feld muss ein Variablenname wie MY_KEY in doppelten geschweiften Klammern sein",
+      "expired": "Die Variable {{name}} ist abgelaufen; aktualisieren Sie sie zuerst erfolgreich"
     },
     "inputHint": "Geben Sie {{ ein, um eine API-Schlüssel-Variable zu verwenden",
     "liveUpdateFailed": "Variable {{name}} wurde aktualisiert, aber das Aktualisieren der Client-Konfiguration ist fehlgeschlagen: {{error}}",
     "autoRefreshFailed": "Aktualisierung der Variable {{name}} fehlgeschlagen; der aktive Schlüssel ist noch gültig: {{error}}",
-    "autoRefreshFailedExpired": "Aktualisierung der Variable {{name}} fehlgeschlagen und der aktuelle Schlüssel ist abgelaufen: {{error}}"
+    "autoRefreshFailedExpired": "Aktualisierung der Variable {{name}} fehlgeschlagen und der aktuelle Schlüssel ist abgelaufen: {{error}}",
+    "timeoutInvalid": "Ganzzahl zwischen 5 und 300 eingeben",
+    "leadTimeInvalid": "Ganzzahl zwischen 0 und 10080 eingeben",
+    "retryCountInvalid": "Ganzzahl zwischen 0 und 5 eingeben"
   }
 }

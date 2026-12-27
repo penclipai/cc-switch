@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { useApiKeyVars } from "@/lib/query/apiKeyVars";
@@ -79,7 +79,7 @@ export function ApiKeyVarsSection({
   const [editing, setEditing] = useState<ApiKeyVar | undefined>(undefined);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState<ApiKeyVar | null>(null);
-  const [refreshing, setRefreshing] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<Set<string>>(() => new Set());
   const [guideExpanded, setGuideExpanded] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -87,6 +87,10 @@ export function ApiKeyVarsSection({
   const [nodePath, setNodePath] = useState(
     settings.apiKeyRefreshNodePath ?? "",
   );
+
+  useEffect(() => {
+    setNodePath(settings.apiKeyRefreshNodePath ?? "");
+  }, [settings.apiKeyRefreshNodePath]);
 
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
@@ -111,7 +115,11 @@ export function ApiKeyVarsSection({
   };
 
   const refresh = async (name: string) => {
-    setRefreshing(name);
+    setRefreshing((prev) => {
+      const next = new Set(prev);
+      next.add(name);
+      return next;
+    });
     try {
       const outcome = await apiKeyVarsApi.refresh(name);
       if (outcome.success) {
@@ -121,8 +129,14 @@ export function ApiKeyVarsSection({
             value: outcome.maskedValue ?? "",
           }),
         );
+      } else {
+        toast.error(
+          t("apiKeyVars.refreshFailed", {
+            name,
+            error: outcome.error ?? "",
+          }),
+        );
       }
-      // 失败由全局的刷新失败事件统一提示
     } catch (e) {
       toast.error(
         t("apiKeyVars.refreshFailed", {
@@ -131,7 +145,11 @@ export function ApiKeyVarsSection({
         }),
       );
     } finally {
-      setRefreshing(null);
+      setRefreshing((prev) => {
+        const next = new Set(prev);
+        next.delete(name);
+        return next;
+      });
       void invalidate();
     }
   };
@@ -255,11 +273,11 @@ export function ApiKeyVarsSection({
                       size="icon-compact"
                       title={t("apiKeyVars.refreshNow")}
                       aria-label={t("apiKeyVars.refreshNow")}
-                      disabled={!v.scriptDir || refreshing === v.name}
+                      disabled={!v.scriptDir || refreshing.has(v.name)}
                       onClick={() => void refresh(v.name)}
                     >
                       <RefreshCw
-                        className={`h-3.5 w-3.5 ${refreshing === v.name ? "animate-spin" : ""}`}
+                        className={`h-3.5 w-3.5 ${refreshing.has(v.name) ? "animate-spin" : ""}`}
                       />
                     </Button>
                     <Button
@@ -334,10 +352,16 @@ export function ApiKeyVarsSection({
               className="font-mono"
               onChange={(e) => setNodePath(e.target.value)}
               onBlur={() => {
-                if (
-                  (settings.apiKeyRefreshNodePath ?? "") !== nodePath.trim()
-                ) {
-                  void onAutoSave({ apiKeyRefreshNodePath: nodePath.trim() });
+                const previous = settings.apiKeyRefreshNodePath ?? "";
+                const trimmed = nodePath.trim();
+                if (previous !== trimmed) {
+                  void onAutoSave({ apiKeyRefreshNodePath: trimmed }).then(
+                    (saved) => {
+                      if (!saved) {
+                        setNodePath(previous);
+                      }
+                    },
+                  );
                 }
               }}
             />

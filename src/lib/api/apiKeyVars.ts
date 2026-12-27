@@ -74,12 +74,15 @@ export interface ApiKeyVarRefreshOutcome {
   resolvedScript?: string;
   needsAttention: boolean;
   valueExpired: boolean;
+  hasValue?: boolean;
+  reason?: string;
   updatedProviders: ApiKeyVarReference[];
   liveErrors: string[];
 }
 
 export type ApiKeyRefStatus =
   | "ok"
+  | "expired"
   | "unknown"
   | "disabled"
   | "noValue"
@@ -127,10 +130,17 @@ export function apiKeyRefStatus(
   }
   const name = parseApiKeyRef(value);
   if (!name) return null;
-  const variable = vars?.find((v) => v.name === name);
+  if (vars === undefined) return null;
+  const variable = vars.find((v) => v.name === name);
   if (!variable) return { name, status: "unknown" };
   if (!variable.enabled) return { name, status: "disabled", variable };
   if (!variable.hasValue) return { name, status: "noValue", variable };
+  if (
+    variable.state.expiresAt !== undefined &&
+    variable.state.expiresAt <= Date.now()
+  ) {
+    return { name, status: "expired", variable };
+  }
   return { name, status: "ok", variable };
 }
 

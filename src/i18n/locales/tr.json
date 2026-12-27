@@ -5342,11 +5342,15 @@
       "unknown": "{{name}} değişkeni tanımlı değil; Ayarlar → API Anahtarı Değişkenleri bölümünden ekleyin",
       "disabled": "{{name}} değişkeni devre dışı; bu sağlayıcı etkinleştirilemez",
       "noValue": "{{name}} değişkeninin henüz değeri yok; önce yenileyin",
-      "malformed": "Geçersiz başvuru: tüm alan, çift küme parantezine alınmış MY_KEY gibi bir değişken adı olmalıdır"
+      "malformed": "Geçersiz başvuru: tüm alan, çift küme parantezine alınmış MY_KEY gibi bir değişken adı olmalıdır",
+      "expired": "{{name}} değişkeninin süresi doldu; kullanmadan önce başarıyla yenileyin"
     },
     "inputHint": "API anahtarı değişkeni kullanmak için {{ yazın",
     "liveUpdateFailed": "{{name}} değişkeni yenilendi ancak istemci yapılandırması güncellenemedi: {{error}}",
     "autoRefreshFailed": "{{name}} değişkeni yenilenemedi; kullanımdaki anahtar hâlâ geçerli: {{error}}",
-    "autoRefreshFailedExpired": "{{name}} değişkeni yenilenemedi ve geçerli anahtarın süresi doldu: {{error}}"
+    "autoRefreshFailedExpired": "{{name}} değişkeni yenilenemedi ve geçerli anahtarın süresi doldu: {{error}}",
+    "timeoutInvalid": "5 ile 300 arasında bir tam sayı girin",
+    "leadTimeInvalid": "0 ile 10080 arasında bir tam sayı girin",
+    "retryCountInvalid": "0 ile 5 arasında bir tam sayı girin"
   }
 }

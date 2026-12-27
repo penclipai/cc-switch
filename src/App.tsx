@@ -390,8 +390,10 @@ function App() {
   useEffect(() => preloadOnIdle(loadAddProviderDialog), []);
   const [usageProvider, setUsageProvider] = useState<Provider | null>(null);
   const [usageModalSession, setUsageModalSession] = useState(0);
+  const usageModalSessionRef = useRef(0);
   const openUsageScriptModal = useCallback((provider: Provider) => {
-    setUsageModalSession((n) => n + 1);
+    usageModalSessionRef.current += 1;
+    setUsageModalSession(usageModalSessionRef.current);
     setUsageProvider(provider);
   }, []);
   const [confirmAction, setConfirmAction] = useState<{
@@ -646,16 +648,20 @@ function App() {
     API_KEY_VAR_REFRESH_FAILED_EVENT,
     async (outcome) => {
       await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
-      if (!outcome) return;
-      const key = outcome.valueExpired
-        ? "apiKeyVars.autoRefreshFailedExpired"
-        : "apiKeyVars.autoRefreshFailed";
+      if (!outcome || outcome.reason === "manual") return;
+      const key =
+        outcome.valueExpired && outcome.hasValue
+          ? "apiKeyVars.autoRefreshFailedExpired"
+          : outcome.hasValue === false
+            ? "apiKeyVars.refreshFailed"
+            : "apiKeyVars.autoRefreshFailed";
       toast.error(t(key, { name: outcome.name, error: outcome.error ?? "" }));
     },
   );
 
   useTauriEvent("universal-provider-synced", async () => {
     await queryClient.invalidateQueries({ queryKey: ["providers"] });
+    await queryClient.invalidateQueries({ queryKey: API_KEY_VARS_QUERY_KEY });
     try {
       await providersApi.updateTrayMenu();
     } catch (error) {
@@ -1022,6 +1028,7 @@ function App() {
   const closeProviderPanels = () => {
     setIsAddOpen(false);
     editProviderStore.close();
+    usageModalSessionRef.current += 1;
     setUsageProvider(null);
   };
 
@@ -2087,20 +2094,27 @@ function App() {
           currentProviderId={currentProviderId}
         />
 
-        {effectiveUsageProvider && (
-          <UsageScriptModal
-            key={`${activeApp}:${effectiveUsageProvider.id}:${usageModalSession}`}
-            provider={effectiveUsageProvider}
-            appId={activeApp}
-            isOpen={Boolean(usageProvider)}
-            onClose={() => setUsageProvider(null)}
-            onSave={(script) => {
-              if (usageProvider) {
-                void saveUsageScript(usageProvider, script);
-              }
-            }}
-          />
-        )}
+        {effectiveUsageProvider &&
+          (() => {
+            const target = effectiveUsageProvider;
+            const session = usageModalSession;
+            return (
+              <UsageScriptModal
+                key={`${activeApp}:${target.id}:${session}`}
+                provider={target}
+                appId={activeApp}
+                isOpen={Boolean(usageProvider)}
+                onClose={() => {
+                  if (usageModalSessionRef.current === session) {
+                    setUsageProvider(null);
+                  }
+                }}
+                onSave={async (script) => {
+                  await saveUsageScript(target, script);
+                }}
+              />
+            );
+          })()}
       </Suspense>
 
       <OpenTerminalDialog

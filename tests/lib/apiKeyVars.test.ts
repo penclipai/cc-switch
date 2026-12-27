@@ -39,6 +39,10 @@ describe("apiKeyVars helpers", () => {
 
   it("computes reference status from the variable list", () => {
     expect(apiKeyRefStatus("sk-plain", [])).toBeNull();
+    expect(apiKeyRefStatus("{{MY_KEY}}", undefined)).toBeNull();
+    expect(apiKeyRefStatus("x {{MY_KEY}}", undefined)?.status).toBe(
+      "malformed",
+    );
     expect(apiKeyRefStatus("{{MY_KEY}}", [])?.status).toBe("unknown");
     expect(
       apiKeyRefStatus("{{MY_KEY}}", [variable({ enabled: false })])?.status,
@@ -46,6 +50,17 @@ describe("apiKeyVars helpers", () => {
     expect(
       apiKeyRefStatus("{{MY_KEY}}", [variable({ hasValue: false })])?.status,
     ).toBe("noValue");
+    expect(
+      apiKeyRefStatus("{{MY_KEY}}", [
+        variable({
+          state: {
+            consecutiveFailures: 0,
+            needsAttention: false,
+            expiresAt: Date.now() - 1000,
+          },
+        }),
+      ])?.status,
+    ).toBe("expired");
     expect(apiKeyRefStatus("{{MY_KEY}}", [variable()])?.status).toBe("ok");
     expect(apiKeyRefStatus("x {{MY_KEY}}", [variable()])?.status).toBe(
       "malformed",

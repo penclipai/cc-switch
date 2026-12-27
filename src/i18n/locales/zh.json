@@ -5342,11 +5342,15 @@
       "unknown": "变量 {{name}} 未定义，请先在「设置 → API Key 变量」中添加",
       "disabled": "变量 {{name}} 已停用，无法切换到此供应商",
       "noValue": "变量 {{name}} 尚无可用值，请先刷新",
-      "malformed": "引用格式不正确：整个字段必须是以两层花括号包住的变量名，例如 MY_KEY"
+      "malformed": "引用格式不正确：整个字段必须是以两层花括号包住的变量名，例如 MY_KEY",
+      "expired": "变量 {{name}} 已过期，请先成功刷新后再使用"
     },
     "inputHint": "输入 {{ 可引用 API Key 变量",
     "liveUpdateFailed": "变量 {{name}} 已刷新，但更新客户端配置失败：{{error}}",
     "autoRefreshFailed": "变量 {{name}} 自动刷新失败，正在使用的 Key 仍然有效：{{error}}",
-    "autoRefreshFailedExpired": "变量 {{name}} 自动刷新失败，当前 Key 已过期：{{error}}"
+    "autoRefreshFailedExpired": "变量 {{name}} 自动刷新失败，当前 Key 已过期：{{error}}",
+    "timeoutInvalid": "请输入 5–300 之间的整数",
+    "leadTimeInvalid": "请输入 0–10080 之间的整数",
+    "retryCountInvalid": "请输入 0–5 之间的整数"
   }
 }
